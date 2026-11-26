@@ -1,0 +1,23 @@
+# gpuq host list. Copy to ~/.config/gpuq/hosts.toml and replace the
+# example hosts with yours. The coordinator reaches each host with the
+# system `ssh`, so aliases, keys and ControlMaster come from ~/.ssh/config.
+
+# Seconds between probes of each host (nvidia-smi and the lock state).
+probe_secs = 5
+
+# A workstation where people and agents run `flock ~/.cache/gpu.lock <cmd>`.
+[[host]]
+name = "orchid"                # used in --host and shown in the UI
+alias = "orchid.example"       # ssh alias; defaults to name
+workdir = "~/.cache/gpuq"      # job files and logs on the host
+tags = ["home", "sm120"]
+lock = { file = "~/.cache/gpu.lock" }
+
+# A rented box whose lock is taken through a wrapper script. The wrapper must
+# run its arguments as a command while it holds the lock, for example
+# `exec flock /workspace/gpu.lock "$@"`.
+[[host]]
+name = "juniper"
+workdir = "/workspace/gpuq"
+tags = ["rented"]
+lock = { file = "/workspace/gpu.lock", wrapper = "/workspace/hold.sh" }

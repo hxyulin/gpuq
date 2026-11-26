@@ -1,0 +1,557 @@
+//! API tests against a fake host backend: no SSH involved.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use gpuq::config::{Config, HostConfig, LockConfig};
+use gpuq::coordinator::{Coordinator, Timing};
+use gpuq::host::{Backend, Files, HostError, Launch, Mode, Poll, Probe};
+use gpuq::model::{Gpu, GpuProc, Item, LockHolder, State, Status};
+use gpuq::store::Store;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-token";
+
+#[derive(Default)]
+struct FakeState {
+    gpus: HashMap<String, Vec<Gpu>>,
+    holders: HashMap<String, Vec<LockHolder>>,
+    jobs: HashMap<String, Files>,
+    launches: Vec<(String, Launch)>,
+    deadlines: Vec<(String, u64)>,
+    signals: Vec<String>,
+}
+
+/// A fleet in memory. Launched jobs run until the test finishes them.
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<FakeState>>);
+
+impl Fake {
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        self.0.lock().expect("fake lock")
+    }
+
+    fn add_host(&self, name: &str, cap: &str, mem_gib: u64) {
+        let gpu = Gpu {
+            index: 0,
+            uuid: format!("GPU-{name}"),
+            name: "Fake GPU".into(),
+            cap: cap.into(),
+            mem_total_mib: mem_gib * 1024,
+            mem_used_mib: 0,
+            util_pct: Some(0),
+            power_w: Some(20.0),
+            procs: Vec::new(),
+        };
+        self.state().gpus.insert(name.into(), vec![gpu]);
+    }
+
+    fn set_holders(&self, host: &str, holders: Vec<LockHolder>) {
+        self.state().holders.insert(host.into(), holders);
+    }
+
+    fn set_procs(&self, host: &str, procs: Vec<GpuProc>) {
+        self.state().gpus.get_mut(host).expect("host")[0].procs = procs;
+    }
+
+    fn dir_of(&self, id: i64) -> Option<String> {
+        let prefix = format!("{id}-");
+        self.state()
+            .jobs
+            .keys()
+            .find(|k| k.starts_with(&prefix))
+            .cloned()
+    }
+
+    fn finish(&self, id: i64, code: i32, output: &[u8]) {
+        let dir = self.dir_of(id).expect("job was launched");
+        let mut state = self.state();
+        let files = state.jobs.get_mut(&dir).expect("job");
+        files.log.extend_from_slice(output);
+        files.exit = Some(code);
+        files.alive = false;
+    }
+
+    fn launches(&self) -> Vec<(String, Launch)> {
+        self.state().launches.clone()
+    }
+}
+
+impl Backend for Fake {
+    async fn probe(&self, host: &HostConfig) -> Result<Probe, HostError> {
+        let state = self.state();
+        let gpus = state
+            .gpus
+            .get(&host.name)
+            .cloned()
+            .ok_or_else(|| HostError::Unreachable {
+                host: host.name.clone(),
+                detail: "down".into(),
+            })?;
+        Ok(Probe {
+            gpus,
+            holders: state.holders.get(&host.name).cloned().unwrap_or_default(),
+        })
+    }
+
+    async fn launch(&self, host: &HostConfig, launch: &Launch) -> Result<(), HostError> {
+        let mut state = self.state();
+        state.launches.push((host.name.clone(), launch.clone()));
+        state.jobs.insert(
+            launch.dir.clone(),
+            Files {
+                started: Some(gpuq::model::now()),
+                exit: None,
+                alive: true,
+                log: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn poll(&self, _host: &HostConfig, dir: &str, offset: u64) -> Result<Poll, HostError> {
+        let state = self.state();
+        Ok(match state.jobs.get(dir) {
+            None => Poll::Missing,
+            Some(files) => {
+                let start = usize::try_from(offset).expect("small").min(files.log.len());
+                Poll::Present(Files {
+                    log: files.log[start..].to_vec(),
+                    ..files.clone()
+                })
+            }
+        })
+    }
+
+    async fn signal(&self, _host: &HostConfig, dir: &str) -> Result<(), HostError> {
+        let mut state = self.state();
+        state.signals.push(dir.into());
+        if let Some(files) = state.jobs.get_mut(dir) {
+            files.exit = Some(143);
+            files.alive = false;
+        }
+        Ok(())
+    }
+
+    async fn set_deadline(
+        &self,
+        _host: &HostConfig,
+        dir: &str,
+        secs: u64,
+    ) -> Result<(), HostError> {
+        let mut state = self.state();
+        state.deadlines.push((dir.into(), secs));
+        if secs == 0
+            && let Some(files) = state.jobs.get_mut(dir)
+        {
+            files.exit = Some(0);
+            files.alive = false;
+        }
+        Ok(())
+    }
+}
+
+fn host(name: &str, tags: &[&str]) -> HostConfig {
+    HostConfig {
+        name: name.into(),
+        alias: None,
+        workdir: "~/gpuq".into(),
+        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        lock: LockConfig {
+            file: "/tmp/gpu.lock".into(),
+            wrapper: None,
+        },
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "api-{name}-{}-{}",
+        std::process::id(),
+        gpuq::model::now()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("logs")).expect("scratch dir");
+    dir
+}
+
+const TIMING: Timing = Timing {
+    probe: Duration::from_millis(30),
+    follow: Duration::from_millis(10),
+};
+
+/// Starts a coordinator over `fake` with hosts `a` (sm_120, 32 GiB) and
+/// `b` (sm_89, 24 GiB), keeping its database in `dir`.
+fn start(fake: &Fake, dir: &std::path::Path) -> Router {
+    let config = Config {
+        probe_secs: 1,
+        ssh: vec!["ssh".into()],
+        hosts: vec![host("a", &["big"]), host("b", &[])],
+    };
+    let store = Store::open(&dir.join("gpuq.db")).expect("store");
+    let coord =
+        Coordinator::new(fake.clone(), config, store, dir.join("logs"), TIMING).expect("coord");
+    coord.start().expect("start");
+    gpuq::api::router(coord, TOKEN.into())
+}
+
+fn fleet() -> Fake {
+    let fake = Fake::default();
+    fake.add_host("a", "sm_120", 32);
+    fake.add_host("b", "sm_89", 24);
+    fake
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if method == "POST" {
+        req = req
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json");
+    }
+    let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+    let resp = app
+        .clone()
+        .oneshot(req.body(body).expect("request"))
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, bytes.to_vec())
+}
+
+async fn json_call<T: serde::de::DeserializeOwned>(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> T {
+    let (status, bytes) = call(app, method, uri, body).await;
+    assert!(
+        status.is_success(),
+        "{method} {uri}: {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).expect("json body")
+}
+
+async fn wait(app: &Router, id: i64, until: &str) -> Item {
+    json_call(
+        app,
+        "GET",
+        &format!("/api/items/{id}/wait?until={until}&timeout=5"),
+        None,
+    )
+    .await
+}
+
+async fn submit(app: &Router, body: Value) -> Item {
+    json_call(app, "POST", "/api/jobs", Some(body)).await
+}
+
+#[tokio::test]
+async fn job_runs_and_reports_exit_code_and_log() {
+    let fake = fleet();
+    let app = start(&fake, &scratch("job"));
+
+    let item = submit(&app, json!({"command": "nvidia-smi", "agent": "tester"})).await;
+    assert_eq!(item.state, State::Queued);
+    let item = wait(&app, item.id, "running").await;
+    assert_eq!(item.state, State::Running);
+    assert!(item.host.is_some());
+
+    fake.finish(item.id, 3, b"hello\nworld\n");
+    let item = wait(&app, item.id, "ended").await;
+    assert_eq!(item.state, State::Exited);
+    assert_eq!(item.exit_code, Some(3));
+
+    let (status, log) = call(&app, "GET", &format!("/api/items/{}/log", item.id), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(log, b"hello\nworld\n");
+    let (_, followed) = call(
+        &app,
+        "GET",
+        &format!("/api/items/{}/log?follow=true&offset=6", item.id),
+        None,
+    )
+    .await;
+    assert_eq!(followed, b"world\n");
+
+    let events: Vec<(i64, String)> =
+        json_call(&app, "GET", &format!("/api/items/{}/events", item.id), None).await;
+    assert!(
+        events
+            .iter()
+            .any(|(_, e)| e.contains("exited with status 3")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn writes_need_the_token() {
+    let fake = fleet();
+    let app = start(&fake, &scratch("token"));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/jobs")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"command": "true"}).to_string()))
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, "GET", "/api/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn requirements_pick_the_host() {
+    let fake = fleet();
+    let app = start(&fake, &scratch("req"));
+    let small = submit(&app, json!({"command": "x", "req": {"caps": ["sm_89"]}})).await;
+    let big = submit(&app, json!({"command": "x", "req": {"min_mem_mib": 30000}})).await;
+    let tagged = submit(&app, json!({"command": "x", "req": {"hosts": ["big"]}})).await;
+    assert_eq!(
+        wait(&app, small.id, "running").await.host.as_deref(),
+        Some("b")
+    );
+    assert_eq!(
+        wait(&app, big.id, "running").await.host.as_deref(),
+        Some("a")
+    );
+    // Host a is busy with `big`, so the tagged job waits.
+    let status: Status = json_call(&app, "GET", "/api/status", None).await;
+    let entry = status
+        .queue
+        .iter()
+        .find(|e| e.item.id == tagged.id)
+        .expect("tagged job is queued");
+    assert_eq!(entry.eligible, 1);
+    fake.finish(big.id, 0, b"");
+    assert_eq!(
+        wait(&app, tagged.id, "running").await.host.as_deref(),
+        Some("a")
+    );
+}
+
+#[tokio::test]
+async fn foreign_lock_holders_and_processes_block_dispatch() {
+    let fake = fleet();
+    fake.set_holders(
+        "a",
+        vec![LockHolder {
+            pid: 42,
+            cmd: "flock /tmp/gpu.lock python train.py".into(),
+        }],
+    );
+    fake.set_procs(
+        "b",
+        vec![GpuProc {
+            pid: 7,
+            name: "someone-elses-job".into(),
+            mem_mib: Some(1000),
+        }],
+    );
+    let app = start(&fake, &scratch("block"));
+    let item = submit(&app, json!({"command": "x"})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status: Status = json_call(&app, "GET", "/api/status", None).await;
+    assert_eq!(status.queue.len(), 1, "both GPUs are busy");
+    assert_eq!(status.hosts[0].holders.len(), 1);
+    assert!(fake.launches().is_empty());
+
+    fake.set_procs("b", Vec::new());
+    assert_eq!(
+        wait(&app, item.id, "running").await.host.as_deref(),
+        Some("b")
+    );
+    assert_eq!(
+        fake.state().signals,
+        Vec::<String>::new(),
+        "foreign work untouched"
+    );
+}
+
+#[tokio::test]
+async fn priority_and_cancel() {
+    let fake = fleet();
+    fake.set_holders(
+        "a",
+        vec![LockHolder {
+            pid: 1,
+            cmd: "x".into(),
+        }],
+    );
+    fake.set_holders(
+        "b",
+        vec![LockHolder {
+            pid: 1,
+            cmd: "x".into(),
+        }],
+    );
+    let app = start(&fake, &scratch("prio"));
+    let first = submit(&app, json!({"command": "one"})).await;
+    let second = submit(&app, json!({"command": "two"})).await;
+    let _: Item = json_call(
+        &app,
+        "POST",
+        &format!("/api/items/{}/priority", second.id),
+        Some(json!({"priority": 5})),
+    )
+    .await;
+    let status: Status = json_call(&app, "GET", "/api/status", None).await;
+    let order: Vec<i64> = status.queue.iter().map(|e| e.item.id).collect();
+    assert_eq!(order, [second.id, first.id]);
+
+    let cancelled: Item = json_call(
+        &app,
+        "POST",
+        &format!("/api/items/{}/cancel", first.id),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.state, State::Cancelled);
+
+    fake.set_holders("b", Vec::new());
+    let running = wait(&app, second.id, "running").await;
+    let _: Item = json_call(
+        &app,
+        "POST",
+        &format!("/api/items/{}/cancel", running.id),
+        None,
+    )
+    .await;
+    let ended = wait(&app, running.id, "ended").await;
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(fake.state().signals.len(), 1);
+
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/api/items/{}/cancel", ended.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn lease_exec_renew_release() {
+    let fake = fleet();
+    let app = start(&fake, &scratch("lease"));
+    let lease: Item = json_call(
+        &app,
+        "POST",
+        "/api/leases",
+        Some(json!({"secs": 600, "req": {"caps": ["sm_120"]}})),
+    )
+    .await;
+    let lease = wait(&app, lease.id, "running").await;
+    assert_eq!(lease.state, State::Running);
+    assert_eq!(lease.host.as_deref(), Some("a"));
+    assert!(lease.expires_at.is_some());
+
+    let job = submit(&app, json!({"command": "nvidia-smi", "lease_id": lease.id})).await;
+    assert_eq!(job.state, State::Starting);
+    assert_eq!(job.host.as_deref(), Some("a"));
+    let job = wait(&app, job.id, "running").await;
+    let launch = fake
+        .launches()
+        .into_iter()
+        .find(|(_, l)| l.dir.starts_with(&format!("{}-", job.id)))
+        .expect("exec launched");
+    let Mode::Job { lease_dir, .. } = launch.1.mode else {
+        panic!("exec launches a job");
+    };
+    assert_eq!(lease_dir, fake.dir_of(lease.id), "exec skips the lock");
+    fake.finish(job.id, 0, b"ok\n");
+    assert_eq!(wait(&app, job.id, "ended").await.exit_code, Some(0));
+
+    let renewed: Item = json_call(
+        &app,
+        "POST",
+        &format!("/api/leases/{}/renew", lease.id),
+        Some(json!({"secs": 1200})),
+    )
+    .await;
+    assert!(renewed.expires_at > lease.expires_at);
+
+    let _: Item = json_call(
+        &app,
+        "POST",
+        &format!("/api/leases/{}/release", lease.id),
+        None,
+    )
+    .await;
+    let ended = wait(&app, lease.id, "ended").await;
+    assert_eq!(ended.state, State::Released);
+    let deadlines: Vec<u64> = fake.state().deadlines.iter().map(|d| d.1).collect();
+    assert_eq!(deadlines, [1200, 0]);
+
+    // Exec into an ended lease is refused.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/jobs",
+        Some(json!({"command": "x", "lease_id": lease.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn restart_reconciles_with_host_files() {
+    let fake = fleet();
+    let dir = scratch("restart");
+    // Run the first coordinator on its own runtime, so that dropping the
+    // runtime stops all of its tasks, as a coordinator restart would.
+    let id = {
+        let (fake, dir) = (fake.clone(), dir.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("runtime");
+            rt.block_on(async {
+                let app = start(&fake, &dir);
+                let item = submit(&app, json!({"command": "long"})).await;
+                wait(&app, item.id, "running").await.id
+            })
+        })
+        .join()
+        .expect("first coordinator")
+    };
+    // The job ends on the host while no coordinator runs.
+    fake.finish(id, 7, b"done while away\n");
+    let app = start(&fake, &dir);
+    let item = wait(&app, id, "ended").await;
+    assert_eq!(item.state, State::Exited);
+    assert_eq!(item.exit_code, Some(7));
+    let (_, log) = call(&app, "GET", &format!("/api/items/{id}/log"), None).await;
+    assert_eq!(log, b"done while away\n");
+}
+
+#[tokio::test]
+async fn items_that_vanish_from_the_host_are_lost() {
+    let fake = fleet();
+    let dir = scratch("requeue");
+    let app = start(&fake, &dir);
+    let item = submit(&app, json!({"command": "x", "req": {"hosts": ["b"]}})).await;
+    wait(&app, item.id, "running").await;
+    // The host loses the job directory, for example to a wiped disk.
+    {
+        let mut state = fake.state();
+        let key = state
+            .jobs
+            .keys()
+            .find(|k| k.starts_with(&format!("{}-", item.id)))
+            .cloned()
+            .expect("launched");
+        state.jobs.remove(&key);
+    }
+    let ended = wait(&app, item.id, "ended").await;
+    assert_eq!(ended.state, State::Lost);
+}

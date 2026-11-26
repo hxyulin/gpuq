@@ -1,0 +1,190 @@
+//! The `gpuq` binary: `gpuq serve` runs the coordinator, everything else is a client.
+
+mod cli;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use gpuq::config::{self, Config};
+use gpuq::coordinator::{Coordinator, Timing};
+use gpuq::host::Ssh;
+use gpuq::store::Store;
+use gpuq::units;
+
+/// Queue GPU work across SSH hosts.
+#[derive(Parser)]
+#[command(name = "gpuq", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the coordinator, its API and the web UI.
+    Serve(ServeArgs),
+    /// Queue a command, stream its output and exit with its status.
+    Run(cli::RunArgs),
+    /// Wait for a GPU and hold its host lock for a while.
+    Lease(cli::LeaseArgs),
+    /// Run a command inside a lease.
+    Exec(cli::ExecArgs),
+    /// Extend a lease.
+    Renew {
+        id: i64,
+        /// New remaining length, such as 30m.
+        #[arg(long = "for", value_parser = units::parse_duration, default_value = "30m")]
+        secs: u64,
+    },
+    /// End a lease.
+    Release { id: i64 },
+    /// Print a job's output.
+    Logs {
+        id: i64,
+        /// Keep printing until the job ends.
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Cancel a queued or running job or lease.
+    Cancel { id: i64 },
+    /// Set the manual priority of a queued item; higher runs first.
+    Prio {
+        id: i64,
+        #[arg(allow_hyphen_values = true)]
+        priority: i64,
+    },
+    /// Show GPUs, the queue and running work.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent jobs and leases.
+    Jobs {
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the web UI address with the token, for opening on another device.
+    Url,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Address to listen on. Use a private-network address to reach the UI
+    /// from other devices.
+    #[arg(long, default_value = "127.0.0.1:7733")]
+    listen: SocketAddr,
+    /// Host list.
+    #[arg(long, default_value_os_t = config::default_path())]
+    config: PathBuf,
+    /// Database, logs and token.
+    #[arg(long, env = "GPUQ_STATE", default_value_os_t = config::default_state_dir())]
+    state: PathBuf,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime starts");
+    match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("gpuq: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    let client = || cli::Client::from_env();
+    match cli.cmd {
+        Cmd::Serve(args) => serve(args).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Run(args) => cli::run(&client()?, args).await,
+        Cmd::Lease(args) => cli::lease(&client()?, args).await,
+        Cmd::Exec(args) => cli::exec(&client()?, args).await,
+        Cmd::Renew { id, secs } => cli::renew(&client()?, id, secs).await,
+        Cmd::Release { id } => cli::release(&client()?, id).await,
+        Cmd::Logs { id, follow } => cli::logs(&client()?, id, follow).await,
+        Cmd::Cancel { id } => cli::cancel(&client()?, id).await,
+        Cmd::Prio { id, priority } => cli::prio(&client()?, id, priority).await,
+        Cmd::Status { json } => cli::status(&client()?, json).await,
+        Cmd::Jobs { limit, json } => cli::jobs(&client()?, limit, json).await,
+        Cmd::Url => cli::url(&client()?),
+    }
+}
+
+async fn serve(args: ServeArgs) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "gpuq=info".into()),
+        )
+        .init();
+    let config = Config::load(&args.config).with_context(|| {
+        format!(
+            "loading the host list; copy config.example.toml to {} and edit it",
+            args.config.display()
+        )
+    })?;
+    let logs_dir = args.state.join("logs");
+    std::fs::create_dir_all(&logs_dir)
+        .with_context(|| format!("creating {}", logs_dir.display()))?;
+    let token = load_or_create_token(&args.state)?;
+    let store = Store::open(&args.state.join("gpuq.db")).context("opening the database")?;
+    let timing = Timing {
+        probe: Duration::from_secs(config.probe_secs),
+        follow: Duration::from_secs(1),
+    };
+    let backend = Ssh::new(config.ssh.clone(), Duration::from_secs(30));
+    let hosts = config.hosts.len();
+    let coord = Coordinator::new(backend, config, store, logs_dir, timing)?;
+    coord.start()?;
+    let app = gpuq::api::router(coord, token);
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("listening on {}", args.listen))?;
+    tracing::info!("serving {hosts} hosts on http://{}", args.listen);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .context("serving HTTP")
+}
+
+/// Reads `state/token`, creating it with 128 random bits on first start.
+fn load_or_create_token(state: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let path = state.join("token");
+    if let Ok(token) = std::fs::read_to_string(&path) {
+        let token = token.trim().to_owned();
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("reading /dev/urandom")?;
+    let token = bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    std::io::Write::write_all(&mut file, token.as_bytes())?;
+    Ok(token)
+}

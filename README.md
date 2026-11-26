@@ -290,6 +290,10 @@ connection, so it survives a dropped network or the Mac sleeping. The
 coordinator polls the directory every second and copies new log bytes to
 `~/.local/state/gpuq/logs/<id>.log`.
 
+**Shutdown.** SIGINT or SIGTERM stops `gpuq serve`: it stops accepting
+connections, gives open ones 3 seconds, then closes event streams and shells.
+Jobs keep running on their hosts and are picked up at the next start.
+
 **Recovery.** After a restart or a wake from sleep, the coordinator
 reads each unfinished item's directory on its host:
 

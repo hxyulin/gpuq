@@ -202,15 +202,63 @@ async fn serve(args: ServeArgs) -> Result<()> {
             "the remote shell is on: anyone with the token can open a shell on every host"
         );
     }
-    axum::serve(
+    serve_until(listener, app, stop_signal()?, SHUTDOWN_GRACE).await
+}
+
+/// How long open connections get to finish after SIGINT or SIGTERM. Event
+/// streams and shells never finish by themselves, so without a bound a
+/// dashboard left open would keep the server from exiting.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// Resolves on the first SIGINT or SIGTERM.
+fn stop_signal() -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
+    Ok(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+/// Serves `app` until `stop` resolves, then stops accepting connections and
+/// gives open ones `grace` to finish before returning.
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+    grace: Duration,
+) -> Result<()> {
+    let (stopped_tx, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        stop.await;
+        let _ = stopped_tx.send(true);
+    });
+    let mut graceful = stopped.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
-    .context("serving HTTP")
+    .with_graceful_shutdown(async move {
+        let _ = graceful.wait_for(|s| *s).await;
+        tracing::info!(
+            "shutting down; open connections get {}",
+            units::format_duration(grace.as_secs())
+        );
+    });
+    let mut deadline = stopped;
+    tokio::select! {
+        result = async { server.await } => result.context("serving HTTP"),
+        () = async {
+            let _ = deadline.wait_for(|s| *s).await;
+            tokio::time::sleep(grace).await;
+        } => {
+            tracing::info!("closing the connections still open");
+            Ok(())
+        }
+    }
 }
 
 /// Takes `state/serve.lock` so that only one coordinator uses the state directory.
@@ -298,4 +346,49 @@ fn load_or_create_token(state: &Path) -> Result<String> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std::io::Write::write_all(&mut file, token.as_bytes())?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::time::{Duration, Instant};
+
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::get;
+
+    use super::serve_until;
+
+    /// An open event stream must not keep the server from stopping.
+    #[tokio::test]
+    async fn stops_within_the_grace_despite_an_open_stream() {
+        let app = axum::Router::new().route(
+            "/events",
+            get(|| async {
+                Sse::new(futures_util::stream::pending::<Result<Event, Infallible>>())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_until(
+            listener,
+            app,
+            async move {
+                let _ = stop_rx.await;
+            },
+            Duration::from_millis(300),
+        ));
+
+        let response = reqwest::get(format!("http://{addr}/events")).await.unwrap();
+        assert!(response.status().is_success());
+        let started = Instant::now();
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server stopped despite the open stream")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(response);
+    }
 }

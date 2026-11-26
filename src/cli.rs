@@ -399,7 +399,11 @@ pub async fn release(client: &Client, id: ItemId) -> Result<ExitCode> {
 
 pub async fn cancel(client: &Client, id: ItemId) -> Result<ExitCode> {
     let item = client.cancel(id).await?;
-    eprintln!("gpuq: {} {id}: {}", kind_name(item.kind), item.state);
+    if item.state.is_terminal() {
+        eprintln!("gpuq: {} {id} {}", kind_name(item.kind), item.state);
+    } else {
+        eprintln!("gpuq: stopping {} {id}", kind_name(item.kind));
+    }
     Ok(ExitCode::SUCCESS)
 }
 

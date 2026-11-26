@@ -84,6 +84,7 @@ impl Fake {
     }
 }
 
+#[expect(clippy::unused_async_trait_impl, reason = "the fake answers at once")]
 impl Backend for Fake {
     async fn probe(&self, host: &HostConfig) -> Result<Probe, HostError> {
         let state = self.state();
@@ -187,8 +188,8 @@ const TIMING: Timing = Timing {
     follow: Duration::from_millis(10),
 };
 
-/// Starts a coordinator over `fake` with hosts `a` (sm_120, 32 GiB) and
-/// `b` (sm_89, 24 GiB), keeping its database in `dir`.
+/// Starts a coordinator over `fake` with hosts `a` (`sm_120`, 32 GiB) and
+/// `b` (`sm_89`, 24 GiB), keeping its database in `dir`.
 fn start(fake: &Fake, dir: &std::path::Path) -> Router {
     let config = Config {
         probe_secs: 1,
@@ -364,7 +365,7 @@ async fn foreign_lock_holders_and_processes_block_dispatch() {
     let status: Status = json_call(&app, "GET", "/api/status", None).await;
     assert_eq!(status.queue.len(), 1, "both GPUs are busy");
     assert_eq!(status.hosts[0].holders.len(), 1);
-    assert!(fake.launches().is_empty());
+    assert_eq!(fake.launches(), Vec::new());
 
     fake.set_procs("b", Vec::new());
     assert_eq!(

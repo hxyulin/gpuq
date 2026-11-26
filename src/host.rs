@@ -14,7 +14,8 @@
 //! - `started`: Unix time at which the lock was taken;
 //! - `log`: combined stdout and stderr;
 //! - `exit`: the exit status, written last;
-//! - `deadline`: for a lease, the host time at which it ends;
+//! - `deadline`: for a lease, the host time at which it ends, first written
+//!   when the lease takes the lock;
 //! - `members/<dir>`: for a lease, the process groups of `gpuq exec` jobs.
 
 use std::future::Future;

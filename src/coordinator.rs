@@ -236,6 +236,9 @@ impl<B: Backend> Coordinator<B> {
                     return Err(Error::Conflict(format!("lease {lid} is not active")));
                 }
                 item.lease_id = Some(lid);
+                if item.agent.is_none() {
+                    item.agent.clone_from(&lease.agent);
+                }
                 item.state = State::Starting;
                 item.host.clone_from(&lease.host);
                 item.gpu_index = lease.gpu_index;

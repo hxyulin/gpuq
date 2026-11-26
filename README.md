@@ -28,7 +28,9 @@ job commands and logs stay private on a shared network. `--open-reads` serves
 reads without the token, for local development only. The CLI reads the token
 from `GPUQ_TOKEN` or from that file, and finds the server through `GPUQ_URL`
 (default `http://127.0.0.1:7733`). The database (`gpuq.db`) and the job logs
-(`logs/`) live in the same directory.
+(`logs/`) live in the same directory. A second `gpuq serve` on the same
+state directory refuses to start; `serve.lock` there holds the running
+coordinator's pid.
 
 `gpuq url` prints the UI address with the token. Opening it once stores the
 token in the browser.
@@ -130,6 +132,32 @@ lock = { file = "/workspace/gpu.lock", wrapper = "/workspace/hold.sh" }
   runs as `<wrapper> <command>`, so the wrapper must run its arguments while
   it holds the lock.
 
+### Changing the host list
+
+The coordinator rereads `hosts.toml` without a restart:
+
+- on its own, within one probe interval after the file's modification time
+  or size changes;
+- on `gpuq reload`, which prints what changed and exits non-zero if the file
+  is invalid;
+- on SIGHUP.
+
+It parses and validates the whole file first. An invalid file leaves the old
+config in effect; the error goes to the log, the coordinator's events and
+`gpuq reload`. A valid file applies as follows:
+
+| Change | Effect |
+|---|---|
+| New host | Probed at once, then dispatched to like any other. |
+| Changed host (tags, workdir, lock, `ignore_procs`) | New dispatch uses the new settings. Jobs and leases already started keep the settings they started with. |
+| Removed host | No new dispatch. Its running jobs and leases are followed until they end; the host stays in the status, marked removed, until then. |
+| `probe_secs` | Used from the next probe. |
+| `ssh` | Applies after a restart. |
+
+Queued items that no configured host can run stay queued. The status marks
+them unplaceable, and they start if a matching host returns. The UI shows
+each change on its next update.
+
 ## Using the CLI
 
 ```sh
@@ -141,6 +169,7 @@ gpuq cancel 12
 gpuq status                        # GPUs, lock holders, running work, queue
 gpuq jobs                          # recent jobs and leases
 gpuq prio 12 5                     # higher runs first
+gpuq reload                        # reread hosts.toml now
 ```
 
 `gpuq run` waits in the queue, streams the output and exits with the
@@ -252,6 +281,7 @@ parameter for `EventSource`. Only the page at `/` is served without it.
 | `POST /api/items/{id}/priority` | `{"priority": n}` |
 | `POST /api/leases/{id}/renew` | `{"secs": n}` |
 | `POST /api/leases/{id}/release` | release |
+| `POST /api/reload` | reread the host list (`ReloadReport`) |
 
 Request and response types are in `src/model.rs`.
 

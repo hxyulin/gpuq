@@ -2,7 +2,7 @@
 name = "gpuq"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Queue GPU work across SSH hosts for AI coding agents"
 license = "MIT"
 publish = false

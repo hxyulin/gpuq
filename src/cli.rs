@@ -9,8 +9,8 @@ use clap::Args;
 use futures_util::StreamExt;
 use gpuq::config;
 use gpuq::model::{
-    Item, ItemId, JobRequest, Kind, LeaseRequest, PriorityRequest, RenewRequest, Requirements,
-    State, Status,
+    Item, ItemId, JobRequest, Kind, LeaseRequest, PriorityRequest, ReloadReport, RenewRequest,
+    Requirements, State, Status,
 };
 use gpuq::units::{self, format_duration};
 use serde::Serialize;
@@ -443,6 +443,27 @@ pub async fn logs(client: &Client, id: ItemId, follow: bool) -> Result<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
+pub async fn reload(client: &Client) -> Result<ExitCode> {
+    let report: ReloadReport = client.post("/api/reload", &serde_json::json!({})).await?;
+    let mut parts = Vec::new();
+    for (label, names) in [
+        ("added", &report.added),
+        ("changed", &report.changed),
+        ("removed", &report.removed),
+    ] {
+        if !names.is_empty() {
+            parts.push(format!("{label} {}", names.join(", ")));
+        }
+    }
+    parts.extend(report.notes.iter().cloned());
+    if parts.is_empty() {
+        eprintln!("gpuq: reloaded; no host changes");
+    } else {
+        eprintln!("gpuq: reloaded: {}", parts.join("; "));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// The Tailscale CLI inside the macOS app, used when `tailscale` is not on PATH.
 const TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
@@ -511,7 +532,12 @@ pub async fn status(client: &Client, json: bool) -> Result<ExitCode> {
                 format!("lock held by {}", h.join("; "))
             }
         };
-        println!("{}  {state}", host.name);
+        let removed = if host.removed {
+            "  removed from config; finishing its work"
+        } else {
+            ""
+        };
+        println!("{}  {state}{removed}", host.name);
         for g in &host.gpus {
             println!(
                 "  gpu {}  {}  {}  {:.1}/{:.1} GiB  {}  {}",
@@ -549,11 +575,15 @@ pub async fn status(client: &Client, json: bool) -> Result<ExitCode> {
     if !status.queue.is_empty() {
         println!("\nqueue");
         for entry in &status.queue {
+            let fits = if entry.unplaceable {
+                "no configured GPU fits".to_owned()
+            } else {
+                format!("fits {}", entry.eligible)
+            };
             println!(
-                "  {}  prio {}  fits {}  waiting {}",
+                "  {}  prio {}  {fits}  waiting {}",
                 describe(&entry.item),
                 entry.item.priority,
-                entry.eligible,
                 age(now, entry.item.submitted_at)
             );
         }

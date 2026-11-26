@@ -12,7 +12,7 @@ use gpuq::api::Reads;
 use gpuq::config::{Config, HostConfig, LockConfig};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::{Backend, Files, HostError, Launch, Mode, Poll, Probe};
-use gpuq::model::{Gpu, GpuProc, Item, LockHolder, State, Status};
+use gpuq::model::{Gpu, GpuProc, Item, LockHolder, ReloadReport, State, Status};
 use gpuq::store::Store;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -25,7 +25,9 @@ struct FakeState {
     gpus: HashMap<String, Vec<Gpu>>,
     holders: HashMap<String, Vec<LockHolder>>,
     jobs: HashMap<String, Files>,
-    launches: Vec<(String, Launch)>,
+    launches: Vec<(HostConfig, Launch)>,
+    /// Job directory and host workdir of every poll.
+    polls: Vec<(String, String)>,
     deadlines: Vec<(String, u64)>,
     signals: Vec<String>,
 }
@@ -80,7 +82,7 @@ impl Fake {
         files.alive = false;
     }
 
-    fn launches(&self) -> Vec<(String, Launch)> {
+    fn launches(&self) -> Vec<(HostConfig, Launch)> {
         self.state().launches.clone()
     }
 }
@@ -105,7 +107,7 @@ impl Backend for Fake {
 
     async fn launch(&self, host: &HostConfig, launch: &Launch) -> Result<(), HostError> {
         let mut state = self.state();
-        state.launches.push((host.name.clone(), launch.clone()));
+        state.launches.push((host.clone(), launch.clone()));
         state.jobs.insert(
             launch.dir.clone(),
             Files {
@@ -118,8 +120,9 @@ impl Backend for Fake {
         Ok(())
     }
 
-    async fn poll(&self, _host: &HostConfig, dir: &str, offset: u64) -> Result<Poll, HostError> {
-        let state = self.state();
+    async fn poll(&self, host: &HostConfig, dir: &str, offset: u64) -> Result<Poll, HostError> {
+        let mut state = self.state();
+        state.polls.push((dir.to_owned(), host.workdir.clone()));
         Ok(match state.jobs.get(dir) {
             None => Poll::Missing,
             Some(files) => {
@@ -186,7 +189,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 const TIMING: Timing = Timing {
-    probe: Duration::from_millis(30),
+    probe: Some(Duration::from_millis(30)),
     follow: Duration::from_millis(10),
 };
 
@@ -597,4 +600,202 @@ async fn items_that_vanish_from_the_host_are_lost() {
     }
     let ended = wait(&app, item.id, "ended").await;
     assert_eq!(ended.state, State::Lost);
+}
+
+// ----- Config reload -----
+
+fn host_block(name: &str, workdir: &str, extra: &str) -> String {
+    format!(
+        "[[host]]\nname = \"{name}\"\nworkdir = \"{workdir}\"\nlock = {{ file = \"/tmp/gpu.lock\" }}\n{extra}\n"
+    )
+}
+
+/// Starts a coordinator whose host list is `dir/hosts.toml`, holding `toml`.
+fn start_from_file(fake: &Fake, dir: &std::path::Path, toml: &str) -> Router {
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, toml).expect("write config");
+    let config = Config::load(&path).expect("valid config");
+    let store = Store::open(&dir.join("gpuq.db")).expect("store");
+    let coord =
+        Coordinator::new(fake.clone(), config, store, dir.join("logs"), TIMING).expect("coord");
+    coord.watch_config(path);
+    coord.start().expect("start");
+    gpuq::api::router(coord, TOKEN.into(), Reads::Token)
+}
+
+fn rewrite(dir: &std::path::Path, toml: &str) {
+    std::fs::write(dir.join("hosts.toml"), toml).expect("write config");
+}
+
+async fn reload(app: &Router) -> ReloadReport {
+    json_call(app, "POST", "/api/reload", None).await
+}
+
+async fn status(app: &Router) -> Status {
+    json_call(app, "GET", "/api/status", None).await
+}
+
+/// Polls the status until `done` holds, for up to five seconds.
+async fn status_until(app: &Router, done: impl Fn(&Status) -> bool) -> Status {
+    for _ in 0..250 {
+        let st = status(app).await;
+        if done(&st) {
+            return st;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "status never reached the expected state: {:?}",
+        status(app).await
+    );
+}
+
+#[tokio::test]
+async fn reload_adds_and_changes_hosts() {
+    let fake = fleet();
+    let dir = scratch("reload-add");
+    let app = start_from_file(&fake, &dir, &host_block("a", "~/gpuq", ""));
+    let on_b = submit(&app, json!({"command": "x", "req": {"hosts": ["b"]}})).await;
+    let st = status_until(&app, |st| {
+        st.hosts.len() == 1 && st.hosts[0].seen_at.is_some()
+    })
+    .await;
+    let entry = st
+        .queue
+        .iter()
+        .find(|e| e.item.id == on_b.id)
+        .expect("queued");
+    assert!(entry.unplaceable, "no configured host is called b yet");
+
+    let toml = host_block("a", "~/gpuq", "tags = [\"new\"]") + &host_block("b", "~/gpuq", "");
+    rewrite(&dir, &toml);
+    let report = reload(&app).await;
+    assert_eq!(report.added, ["b"]);
+    assert_eq!(report.changed, ["a"]);
+    assert_eq!(report.removed, Vec::<String>::new());
+
+    assert_eq!(
+        wait(&app, on_b.id, "running").await.host.as_deref(),
+        Some("b")
+    );
+    let tagged = submit(&app, json!({"command": "x", "req": {"hosts": ["new"]}})).await;
+    assert_eq!(
+        wait(&app, tagged.id, "running").await.host.as_deref(),
+        Some("a")
+    );
+}
+
+#[tokio::test]
+async fn invalid_config_keeps_the_old_one() {
+    let fake = fleet();
+    let dir = scratch("reload-bad");
+    let toml = host_block("a", "~/gpuq", "") + &host_block("b", "~/gpuq", "");
+    let app = start_from_file(&fake, &dir, &toml);
+    rewrite(&dir, "[[host]\nname = ");
+    let (code, body) = call(&app, "POST", "/api/reload", None).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("keeping the previous config"), "{body}");
+
+    // A duplicate host is caught by validation, not just parsing.
+    rewrite(
+        &dir,
+        &(host_block("a", "~/gpuq", "") + &host_block("a", "~/gpuq", "")),
+    );
+    let (code, _) = call(&app, "POST", "/api/reload", None).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let st = status(&app).await;
+    let names: Vec<&str> = st.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    let item = submit(&app, json!({"command": "x", "req": {"hosts": ["b"]}})).await;
+    assert_eq!(
+        wait(&app, item.id, "running").await.host.as_deref(),
+        Some("b")
+    );
+}
+
+#[tokio::test]
+async fn removed_host_finishes_its_work_then_leaves() {
+    let fake = fleet();
+    let dir = scratch("reload-remove");
+    let toml = host_block("a", "~/gpuq", "") + &host_block("b", "~/gpuq", "");
+    let app = start_from_file(&fake, &dir, &toml);
+    let running = submit(&app, json!({"command": "x", "req": {"hosts": ["b"]}})).await;
+    wait(&app, running.id, "running").await;
+
+    rewrite(&dir, &host_block("a", "~/gpuq", ""));
+    assert_eq!(reload(&app).await.removed, ["b"]);
+    let waiting = submit(&app, json!({"command": "y", "req": {"hosts": ["b"]}})).await;
+
+    let st = status(&app).await;
+    let b = st
+        .hosts
+        .iter()
+        .find(|h| h.name == "b")
+        .expect("b stays while busy");
+    assert!(b.removed);
+    assert!(st.active.iter().any(|i| i.id == running.id));
+    let entry = st
+        .queue
+        .iter()
+        .find(|e| e.item.id == waiting.id)
+        .expect("queued");
+    assert!(entry.unplaceable);
+
+    fake.finish(running.id, 0, b"done\n");
+    assert_eq!(wait(&app, running.id, "ended").await.state, State::Exited);
+    let st = status_until(&app, |st| st.hosts.iter().all(|h| h.name != "b")).await;
+    let entry = st.queue.iter().find(|e| e.item.id == waiting.id);
+    assert!(
+        entry.is_some_and(|e| e.unplaceable),
+        "stays queued, not cancelled"
+    );
+}
+
+#[tokio::test]
+async fn running_jobs_keep_the_host_settings_they_started_with() {
+    let fake = fleet();
+    let dir = scratch("reload-change");
+    let app = start_from_file(&fake, &dir, &host_block("a", "~/gpuq", ""));
+    let first = submit(&app, json!({"command": "x"})).await;
+    wait(&app, first.id, "running").await;
+    let first_dir = fake.dir_of(first.id).expect("launched");
+
+    rewrite(&dir, &host_block("a", "/elsewhere", ""));
+    assert_eq!(reload(&app).await.changed, ["a"]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fake.finish(first.id, 0, b"");
+    wait(&app, first.id, "ended").await;
+    let workdirs: Vec<String> = fake
+        .state()
+        .polls
+        .iter()
+        .filter(|(d, _)| *d == first_dir)
+        .map(|(_, w)| w.clone())
+        .collect();
+    assert_ne!(workdirs, Vec::<String>::new());
+    assert!(workdirs.iter().all(|w| w == "~/gpuq"), "{workdirs:?}");
+
+    let second = submit(&app, json!({"command": "x"})).await;
+    wait(&app, second.id, "running").await;
+    let launched_in: Vec<String> = fake
+        .launches()
+        .iter()
+        .map(|(host, _)| host.workdir.clone())
+        .collect();
+    assert_eq!(launched_in, ["~/gpuq", "/elsewhere"]);
+}
+
+#[tokio::test]
+async fn config_file_changes_reload_without_a_request() {
+    let fake = fleet();
+    let dir = scratch("reload-auto");
+    let app = start_from_file(&fake, &dir, &host_block("a", "~/gpuq", ""));
+    rewrite(
+        &dir,
+        &(host_block("a", "~/gpuq", "") + &host_block("b", "~/gpuq", "")),
+    );
+    let st = status_until(&app, |st| st.hosts.iter().any(|h| h.name == "b")).await;
+    assert!(st.hosts.iter().all(|h| !h.removed));
 }

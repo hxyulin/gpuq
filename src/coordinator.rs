@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, SystemTime};
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, watch};
@@ -12,8 +12,8 @@ use crate::config::{Config, HostConfig};
 use crate::dispatch::{self, Assignment, FleetGpu, Queued};
 use crate::host::{Backend, HostError, Launch, Mode, Poll};
 use crate::model::{
-    self, Gpu, HostStatus, Item, ItemId, JobRequest, Kind, LeaseRequest, QueueEntry, State, Status,
-    Stop,
+    self, Gpu, HostStatus, Item, ItemId, JobRequest, Kind, LeaseRequest, QueueEntry, ReloadReport,
+    State, Status, Stop,
 };
 use crate::reconcile::{self, Step};
 use crate::store::{Store, StoreError};
@@ -21,8 +21,8 @@ use crate::store::{Store, StoreError};
 /// How often the coordinator talks to hosts.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// Between probes of each host.
-    pub probe: Duration,
+    /// Between probes of each host; `None` uses `probe_secs` from the config.
+    pub probe: Option<Duration>,
     /// Between polls of each item on a host.
     pub follow: Duration,
 }
@@ -58,6 +58,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Invalid(String),
+    /// The config file could not be loaded; the old config stays in effect.
+    #[error("{0}")]
+    Config(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -83,9 +86,18 @@ impl<B> Clone for Coordinator<B> {
     }
 }
 
+/// The config file and the modification stamp of its last load attempt.
+struct ConfigFile {
+    path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+}
+
 struct Inner<B> {
     backend: B,
-    config: Config,
+    config: RwLock<Arc<Config>>,
+    config_file: Mutex<Option<ConfigFile>>,
+    /// Hosts that have a monitor task.
+    monitors: Mutex<HashSet<String>>,
     timing: Timing,
     logs_dir: PathBuf,
     store: Mutex<Store>,
@@ -93,7 +105,7 @@ struct Inner<B> {
     /// The GPUs last seen on each host, kept while a host is down.
     inventory: Mutex<HashMap<String, Vec<Gpu>>>,
     following: Mutex<HashSet<ItemId>>,
-    wake: HashMap<String, Notify>,
+    wake: Mutex<HashMap<String, Arc<Notify>>>,
     changes: watch::Sender<u64>,
     log_ticks: watch::Sender<u64>,
     dispatching: tokio::sync::Mutex<()>,
@@ -113,22 +125,19 @@ impl<B: Backend> Coordinator<B> {
         timing: Timing,
     ) -> Result<Self, Error> {
         let inventory = store.inventory()?.into_iter().collect();
-        let wake = config
-            .hosts
-            .iter()
-            .map(|h| (h.name.clone(), Notify::new()))
-            .collect();
         Ok(Self {
             inner: Arc::new(Inner {
                 backend,
-                config,
+                config: RwLock::new(Arc::new(config)),
+                config_file: Mutex::new(None),
+                monitors: Mutex::new(HashSet::new()),
                 timing,
                 logs_dir,
                 store: Mutex::new(store),
                 hosts: Mutex::new(HashMap::new()),
                 inventory: Mutex::new(inventory),
                 following: Mutex::new(HashSet::new()),
-                wake,
+                wake: Mutex::new(HashMap::new()),
                 changes: watch::channel(0).0,
                 log_ticks: watch::channel(0).0,
                 dispatching: tokio::sync::Mutex::new(()),
@@ -150,18 +159,56 @@ impl<B: Backend> Coordinator<B> {
         for item in on_hosts {
             self.spawn_follow(item.id);
         }
-        for host in &self.inner.config.hosts {
+        for host in &self.config().hosts {
+            self.spawn_monitor(&host.name);
+        }
+        if self.config_file().is_some() {
             let this = self.clone();
-            let name = host.name.clone();
-            tokio::spawn(async move { this.monitor(&name).await });
+            tokio::spawn(async move { this.watch_config_file().await });
         }
         Ok(())
     }
 
-    /// The configuration the coordinator runs with.
+    /// Reloads the config from `path` when it changes, from [`Coordinator::reload`]
+    /// and from a check of its modification time every probe interval. Call
+    /// before [`Coordinator::start`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn watch_config(&self, path: PathBuf) {
+        let stamp = file_stamp(&path);
+        *self
+            .inner
+            .config_file
+            .lock()
+            .expect("config file lock poisoned") = Some(ConfigFile { path, stamp });
+    }
+
+    fn config_file(&self) -> Option<PathBuf> {
+        self.inner
+            .config_file
+            .lock()
+            .expect("config file lock poisoned")
+            .as_ref()
+            .map(|f| f.path.clone())
+    }
+
+    /// The configuration in effect now.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     #[must_use]
-    pub fn config(&self) -> &Config {
-        &self.inner.config
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(&self.inner.config.read().expect("config lock poisoned"))
+    }
+
+    fn probe_interval(&self, config: &Config) -> Duration {
+        self.inner
+            .timing
+            .probe
+            .unwrap_or_else(|| Duration::from_secs(config.probe_secs))
     }
 
     /// Returns a receiver that changes whenever the status does.
@@ -202,7 +249,13 @@ impl<B: Backend> Coordinator<B> {
     }
 
     fn wake_host(&self, host: &str) {
-        if let Some(n) = self.inner.wake.get(host) {
+        if let Some(n) = self
+            .inner
+            .wake
+            .lock()
+            .expect("wake lock poisoned")
+            .get(host)
+        {
             n.notify_one();
         }
     }
@@ -248,6 +301,12 @@ impl<B: Backend> Coordinator<B> {
         };
         let item = self.store().insert(&item, &self.inner.logs_dir)?;
         if let Some(lease) = &lease {
+            // An exec runs with the settings its lease started with.
+            let store = self.store();
+            if let Some(host) = store.host_config(lease.id)? {
+                store.set_host_config(item.id, &host)?;
+            }
+            drop(store);
             self.event(Some(item.id), &format!("exec in lease {}", lease.id));
             self.spawn_launch(item.clone(), Some(dir_name(lease)));
         } else {
@@ -393,9 +452,9 @@ impl<B: Backend> Coordinator<B> {
         // A running lease ends cleanly through its deadline; anything else,
         // including a lease still waiting for the lock, gets a signal.
         if stop == Stop::Release && item.state == State::Running {
-            self.inner.backend.set_deadline(host, &dir, 0).await?;
+            self.inner.backend.set_deadline(&host, &dir, 0).await?;
         } else {
-            self.inner.backend.signal(host, &dir).await?;
+            self.inner.backend.signal(&host, &dir).await?;
         }
         self.bump();
         Ok(item)
@@ -418,7 +477,7 @@ impl<B: Backend> Coordinator<B> {
         let host = self.host_of(&item)?;
         self.inner
             .backend
-            .set_deadline(host, &dir_name(&item), secs)
+            .set_deadline(&host, &dir_name(&item), secs)
             .await?;
         item.expires_at = Some(model::now() + to_i64(secs));
         self.store().save(&item)?;
@@ -427,11 +486,16 @@ impl<B: Backend> Coordinator<B> {
         Ok(item)
     }
 
-    fn host_of(&self, item: &Item) -> Result<&HostConfig, Error> {
+    /// The host settings for an item: those it was launched with, or the
+    /// current config's for an item launched before they were recorded.
+    fn host_of(&self, item: &Item) -> Result<HostConfig, Error> {
+        if let Some(host) = self.store().host_config(item.id)? {
+            return Ok(host);
+        }
         let name = item.host.as_deref().unwrap_or_default();
-        self.inner
-            .config
+        self.config()
             .host(name)
+            .cloned()
             .ok_or_else(|| Error::Conflict(format!("host {name:?} is not configured")))
     }
 
@@ -456,20 +520,33 @@ impl<B: Backend> Coordinator<B> {
                 store.recent(RECENT, true)?,
             )
         };
+        let config = self.config();
         let hosts: Vec<HostStatus> = {
             let live = self.inner.hosts.lock().expect("hosts lock poisoned");
-            self.inner
-                .config
+            let mut hosts: Vec<HostStatus> = config
                 .hosts
                 .iter()
                 .map(|h| {
-                    live.get(&h.name).cloned().unwrap_or_else(|| HostStatus {
-                        name: h.name.clone(),
-                        tags: h.tags.clone(),
-                        ..HostStatus::default()
-                    })
+                    let mut status = live.get(&h.name).cloned().unwrap_or_default();
+                    status.name.clone_from(&h.name);
+                    status.tags.clone_from(&h.tags);
+                    status.removed = false;
+                    status
                 })
-                .collect()
+                .collect();
+            // Removed hosts stay listed while their monitor runs, that is,
+            // while work started there is still going.
+            let mut removed: Vec<HostStatus> = live
+                .values()
+                .filter(|s| config.host(&s.name).is_none())
+                .map(|s| HostStatus {
+                    removed: true,
+                    ..s.clone()
+                })
+                .collect();
+            removed.sort_by(|a, b| a.name.cmp(&b.name));
+            hosts.extend(removed);
+            hosts
         };
         let inventory = self
             .inner
@@ -477,7 +554,7 @@ impl<B: Backend> Coordinator<B> {
             .lock()
             .expect("inventory lock poisoned")
             .clone();
-        let fleet = self.fleet(&inventory, &hosts, &active, now);
+        let fleet = self.fleet(&config, &inventory, &hosts, &active, now);
         let queue_refs: Vec<Queued<'_>> = queued.iter().map(queued_ref).collect();
         let order = dispatch::ordered(&queue_refs, &fleet, now);
         let queue = order
@@ -489,6 +566,7 @@ impl<B: Backend> Coordinator<B> {
                     .expect("ordered returns queued items")
                     .clone(),
                 eligible,
+                unplaceable: eligible == 0,
             })
             .collect();
         Ok(Status {
@@ -502,16 +580,17 @@ impl<B: Backend> Coordinator<B> {
 
     /// Builds the dispatch view of every known GPU.
     fn fleet<'a>(
-        &'a self,
+        &self,
+        config: &'a Config,
         inventory: &'a HashMap<String, Vec<Gpu>>,
         hosts: &[HostStatus],
         active: &[Item],
         now: i64,
     ) -> Vec<FleetGpu<'a>> {
         let stale_after =
-            to_i64(self.inner.timing.probe.as_secs().max(1)) * i64::from(STALE_PROBES);
+            to_i64(self.probe_interval(config).as_secs().max(1)) * i64::from(STALE_PROBES);
         let mut fleet = Vec::new();
-        for host in &self.inner.config.hosts {
+        for host in &config.hosts {
             let Some(gpus) = inventory.get(&host.name) else {
                 continue;
             };
@@ -537,21 +616,186 @@ impl<B: Backend> Coordinator<B> {
 
     // ----- Monitoring -----
 
-    async fn monitor(&self, name: &str) {
-        let host = self
+    fn spawn_monitor(&self, name: &str) {
+        if !self
             .inner
-            .config
-            .host(name)
-            .expect("monitor runs for configured hosts");
-        let wake = &self.inner.wake[name];
+            .monitors
+            .lock()
+            .expect("monitors lock poisoned")
+            .insert(name.to_owned())
+        {
+            return;
+        }
+        self.inner
+            .wake
+            .lock()
+            .expect("wake lock poisoned")
+            .insert(name.to_owned(), Arc::new(Notify::new()));
+        let this = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { this.monitor(&name).await });
+    }
+
+    /// Probes a host every interval with its current settings. After the host
+    /// leaves the config, it keeps probing with the last settings while work
+    /// started there runs, then removes the host from the status.
+    async fn monitor(&self, name: &str) {
+        let wake = Arc::clone(&self.inner.wake.lock().expect("wake lock poisoned")[name]);
+        let mut last: Option<HostConfig> = None;
         loop {
-            let result = self.inner.backend.probe(host).await;
-            self.record_probe(host, result);
+            let config = self.config();
+            if let Some(host) = config.host(name) {
+                last = Some(host.clone());
+            } else if !self.has_work_on(name) {
+                break;
+            }
+            let Some(host) = last.clone() else { break };
+            let result = self.inner.backend.probe(&host).await;
+            self.record_probe(&host, result);
             self.bump();
             self.dispatch().await;
             tokio::select! {
-                () = tokio::time::sleep(self.inner.timing.probe) => {}
+                () = tokio::time::sleep(self.probe_interval(&config)) => {}
                 () = wake.notified() => {}
+            }
+        }
+        self.inner
+            .hosts
+            .lock()
+            .expect("hosts lock poisoned")
+            .remove(name);
+        self.inner
+            .wake
+            .lock()
+            .expect("wake lock poisoned")
+            .remove(name);
+        self.inner
+            .monitors
+            .lock()
+            .expect("monitors lock poisoned")
+            .remove(name);
+        tracing::info!(host = name, "host removed from the status");
+        self.bump();
+    }
+
+    fn has_work_on(&self, host: &str) -> bool {
+        self.store()
+            .in_states(&[State::Starting, State::Running])
+            .map_or(true, |items| {
+                items.iter().any(|i| i.host.as_deref() == Some(host))
+            })
+    }
+
+    // ----- Config -----
+
+    /// Rereads the config file and applies it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the coordinator has no config file or the
+    /// file is invalid; the old config then stays in effect.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn reload(&self) -> Result<ReloadReport, Error> {
+        let path = self
+            .config_file()
+            .ok_or_else(|| Error::Config("the coordinator has no config file".into()))?;
+        let stamp = file_stamp(&path);
+        if let Some(file) = self
+            .inner
+            .config_file
+            .lock()
+            .expect("config file lock poisoned")
+            .as_mut()
+        {
+            file.stamp = stamp;
+        }
+        match Config::load(&path) {
+            Ok(config) => Ok(self.apply_config(config)),
+            Err(e) => {
+                let msg = format!("{}; keeping the previous config", error_chain(&e));
+                tracing::error!("config reload failed: {msg}");
+                self.event(None, &format!("config reload failed: {msg}"));
+                Err(Error::Config(msg))
+            }
+        }
+    }
+
+    fn apply_config(&self, new: Config) -> ReloadReport {
+        let old = self.config();
+        let mut report = ReloadReport::default();
+        for host in &new.hosts {
+            match old.host(&host.name) {
+                None => report.added.push(host.name.clone()),
+                Some(prev) if prev != host => report.changed.push(host.name.clone()),
+                Some(_) => {}
+            }
+        }
+        report.removed = old
+            .hosts
+            .iter()
+            .filter(|h| new.host(&h.name).is_none())
+            .map(|h| h.name.clone())
+            .collect();
+        if old.probe_secs != new.probe_secs {
+            report
+                .notes
+                .push(format!("probe interval now {}s", new.probe_secs));
+        }
+        if old.ssh != new.ssh {
+            report
+                .notes
+                .push("the ssh command applies after a restart".into());
+        }
+        *self.inner.config.write().expect("config lock poisoned") = Arc::new(new);
+        for name in &report.added {
+            self.spawn_monitor(name);
+        }
+        for name in report.changed.iter().chain(&report.removed) {
+            self.wake_host(name);
+        }
+        let summary = |label: &str, names: &[String]| {
+            (!names.is_empty()).then(|| format!("{label} {}", names.join(", ")))
+        };
+        let parts: Vec<String> = [
+            summary("added", &report.added),
+            summary("changed", &report.changed),
+            summary("removed", &report.removed),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(report.notes.iter().cloned())
+        .collect();
+        let text = if parts.is_empty() {
+            "config reloaded; no host changes".to_owned()
+        } else {
+            format!("config reloaded: {}", parts.join("; "))
+        };
+        self.event(None, &text);
+        self.bump();
+        self.spawn_dispatch();
+        report
+    }
+
+    /// Reloads the config file whenever its modification time or size changes.
+    async fn watch_config_file(&self) {
+        loop {
+            tokio::time::sleep(self.probe_interval(&self.config())).await;
+            let changed = {
+                let guard = self
+                    .inner
+                    .config_file
+                    .lock()
+                    .expect("config file lock poisoned");
+                guard
+                    .as_ref()
+                    .is_some_and(|f| file_stamp(&f.path) != f.stamp)
+            };
+            if changed {
+                // Errors are logged and recorded by reload.
+                let _ = self.reload();
             }
         }
     }
@@ -650,7 +894,8 @@ impl<B: Backend> Coordinator<B> {
             .lock()
             .expect("inventory lock poisoned")
             .clone();
-        let fleet = self.fleet(&inventory, &hosts, &active, now);
+        let config = self.config();
+        let fleet = self.fleet(&config, &inventory, &hosts, &active, now);
         let queue: Vec<Queued<'_>> = queued.iter().map(queued_ref).collect();
         Ok(dispatch::plan(&queue, &fleet, now))
     }
@@ -689,6 +934,10 @@ impl<B: Backend> Coordinator<B> {
             self.finish_with_error(item.id, State::Failed, "host is not configured");
             return false;
         };
+        // Later config changes don't apply to work already started.
+        if let Err(e) = self.store().set_host_config(item.id, &host) {
+            tracing::warn!(item = item.id, "recording host settings: {e}");
+        }
         let mode = match item.kind {
             Kind::Job => Mode::Job {
                 command: item.command.clone().unwrap_or_default(),
@@ -705,7 +954,7 @@ impl<B: Backend> Coordinator<B> {
             gpu_uuid: item.gpu_uuid.clone().unwrap_or_default(),
             mode,
         };
-        match self.inner.backend.launch(host, &launch).await {
+        match self.inner.backend.launch(&host, &launch).await {
             Ok(()) => true,
             // The launch may or may not have happened; following finds out.
             Err(e) if e.is_unreachable() => {
@@ -779,7 +1028,7 @@ impl<B: Backend> Coordinator<B> {
             let poll = match self
                 .inner
                 .backend
-                .poll(host, &dir_name(&item), offset)
+                .poll(&host, &dir_name(&item), offset)
                 .await
             {
                 Ok(poll) => {
@@ -946,4 +1195,22 @@ async fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .await?;
     file.write_all(bytes).await?;
     file.flush().await
+}
+
+/// The modification time and size of a file, to notice edits.
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Formats an error with its sources, such as the TOML parse position.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
 }

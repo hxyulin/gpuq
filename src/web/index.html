@@ -155,12 +155,13 @@ function renderGpus(st) {
       ? `<div class="line">#${mine.id} ${esc(mine.label || mine.command || "lease")} <span class="muted">${esc(mine.agent || "")} · ${mine.state}</span></div>`
       : "";
     const err = h.error ? `<div class="line err">${esc(h.error)}</div>` : !h.seen_at ? `<div class="line muted">probing…</div>` : "";
+    const removed = h.removed ? `<span class="small held">removed</span>` : "";
     const gpus = h.gpus.length ? h.gpus : [null];
     for (const g of gpus) {
-      if (!g) { cards.push(`<div class="card down"><div class="top"><span class="host">${esc(h.name)}</span></div>${err}</div>`); continue; }
+      if (!g) { cards.push(`<div class="card down"><div class="top"><span class="host">${esc(h.name)}</span>${removed}</div>${err}</div>`); continue; }
       const procs = g.procs.map((p) => `<div class="mono muted">${p.pid} ${esc(p.name)}${p.mem_mib != null ? " · " + gib(p.mem_mib) + " GiB" : ""}</div>`).join("");
       cards.push(`<div class="card${down ? " down" : ""}">
-        <div class="top"><span class="host">${esc(h.name)}${h.gpus.length > 1 ? " · " + g.index : ""}</span><span class="muted small">${esc(g.cap)}</span></div>
+        <div class="top"><span class="host">${esc(h.name)}${h.gpus.length > 1 ? " · " + g.index : ""}</span>${removed || `<span class="muted small">${esc(g.cap)}</span>`}</div>
         <div class="muted small">${esc(g.name)}</div>
         <div class="meter">
           <div class="bar"><i style="width:${g.util_pct ?? 0}%;background:var(--load)"></i></div><span>${g.util_pct ?? "–"}%</span>
@@ -241,7 +242,7 @@ function renderActive(st) {
 function renderQueue(st) {
   rows($("queue"), st.queue, (it) => `<div class="row">
       <span class="id">${it.id}</span>${what(it)}
-      <span class="meta">${reqChips(it.req)} fits ${it.eligible} · ${dur(st.now - it.submitted_at)}${it.est_secs ? " · ~" + dur(it.est_secs) : ""}</span>
+      <span class="meta">${reqChips(it.req)} ${it.unplaceable ? `<span class="err">no host fits</span>` : "fits " + it.eligible} · ${dur(st.now - it.submitted_at)}${it.est_secs ? " · ~" + dur(it.est_secs) : ""}</span>
       <span class="acts">
         <button data-act="prio" data-id="${it.id}" data-p="${it.priority - 1}">−</button>
         <span class="prio">${it.priority}</span>

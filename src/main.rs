@@ -72,6 +72,8 @@ enum Cmd {
     },
     /// Print the web UI address with the token, for opening on another device.
     Url,
+    /// Make the coordinator reread its host list now.
+    Reload,
 }
 
 #[derive(Args)]
@@ -120,6 +122,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Status { json } => cli::status(&client()?, json).await,
         Cmd::Jobs { limit, json } => cli::jobs(&client()?, limit, json).await,
         Cmd::Url => cli::url(&client()?),
+        Cmd::Reload => cli::reload(&client()?).await,
     }
 }
 
@@ -139,16 +142,20 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let logs_dir = args.state.join("logs");
     std::fs::create_dir_all(&logs_dir)
         .with_context(|| format!("creating {}", logs_dir.display()))?;
+    // Held until the process exits; the OS releases it even after a crash.
+    let _instance = lock_instance(&args.state)?;
     let token = load_or_create_token(&args.state)?;
     let store = Store::open(&args.state.join("gpuq.db")).context("opening the database")?;
     let timing = Timing {
-        probe: Duration::from_secs(config.probe_secs),
+        probe: None,
         follow: Duration::from_secs(1),
     };
     let backend = Ssh::new(config.ssh.clone(), Duration::from_secs(30));
     let hosts = config.hosts.len();
     let coord = Coordinator::new(backend, config, store, logs_dir, timing)?;
+    coord.watch_config(args.config.clone());
     coord.start()?;
+    reload_on_hangup(coord.clone())?;
     let reads = if args.open_reads {
         Reads::Open
     } else {
@@ -173,6 +180,60 @@ async fn serve(args: ServeArgs) -> Result<()> {
         })
         .await
         .context("serving HTTP")
+}
+
+/// Takes `state/serve.lock` so that only one coordinator uses the state directory.
+fn lock_instance(state: &Path) -> Result<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+
+    let path = state.join("serve.lock");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut pid = String::new();
+            let _ = file.read_to_string(&mut pid);
+            let pid = pid.trim();
+            let holder = if pid.is_empty() {
+                String::new()
+            } else {
+                format!(" (pid {pid})")
+            };
+            anyhow::bail!(
+                "another gpuq serve is running{holder}; it holds {}",
+                path.display()
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+    }
+    file.set_len(0)?;
+    file.rewind()?;
+    write!(file, "{}", std::process::id())?;
+    file.flush()?;
+    Ok(file)
+}
+
+/// Reloads the host list on SIGHUP.
+fn reload_on_hangup(coord: Coordinator<Ssh>) -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut hangups = signal(SignalKind::hangup()).context("listening for SIGHUP")?;
+    tokio::spawn(async move {
+        while hangups.recv().await.is_some() {
+            tracing::info!("SIGHUP: reloading the host list");
+            // Errors are logged and recorded by reload.
+            let _ = coord.reload();
+        }
+    });
+    Ok(())
 }
 
 /// Reads `state/token`, creating it with 128 random bits on first start.

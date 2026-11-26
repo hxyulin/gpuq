@@ -61,6 +61,7 @@ pub fn router<B: Backend>(coord: Coordinator<B>, token: String, reads: Reads) ->
         .route("/api/items/{id}/priority", post(priority::<B>))
         .route("/api/leases/{id}/renew", post(renew::<B>))
         .route("/api/leases/{id}/release", post(release::<B>))
+        .route("/api/reload", post(reload::<B>))
         .route_layer(auth());
     let mut read_routes = Router::new()
         .route("/api/status", get(status::<B>))
@@ -94,7 +95,7 @@ impl IntoResponse for ApiError {
         let code = match &self.0 {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
-            Error::Invalid(_) => StatusCode::BAD_REQUEST,
+            Error::Invalid(_) | Error::Config(_) => StatusCode::BAD_REQUEST,
             Error::Host(_) => StatusCode::BAD_GATEWAY,
             Error::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -339,4 +340,8 @@ async fn release<B: Backend>(
     Path(id): Path<ItemId>,
 ) -> ApiResult<crate::model::Item> {
     Ok(Json(s.coord.release(id).await?))
+}
+
+async fn reload<B: Backend>(State(s): State<Shared<B>>) -> ApiResult<crate::model::ReloadReport> {
+    Ok(Json(s.coord.reload()?))
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::config::HostConfig;
 use crate::model::{Gpu, Item, ItemId, Kind, State, Stop};
 
 /// A database operation failed.
@@ -88,7 +89,47 @@ impl Store {
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        // Added after the first release; older databases lack the column.
+        let has_host_config: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('items') WHERE name = 'host_config'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_host_config {
+            conn.execute_batch("ALTER TABLE items ADD COLUMN host_config TEXT")?;
+        }
         Ok(Self { conn })
+    }
+
+    /// Records the host settings an item was launched with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails.
+    pub fn set_host_config(&self, id: ItemId, host: &HostConfig) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE items SET host_config = ?1 WHERE id = ?2",
+            params![serde_json::to_string(host)?, id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the host settings an item was launched with, if recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or the stored JSON is malformed.
+    pub fn host_config(&self, id: ItemId) -> Result<Option<HostConfig>, StoreError> {
+        let json: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT host_config FROM items WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(match json.flatten() {
+            Some(json) => Some(serde_json::from_str(&json)?),
+            None => None,
+        })
     }
 
     /// Inserts `item`, ignoring its id, and returns it with the assigned id.
@@ -416,6 +457,18 @@ mod tests {
             store.log_path(first.id).expect("query"),
             Some(PathBuf::from(format!("/logs/{}.log", first.id)))
         );
+    }
+
+    #[test]
+    fn keeps_the_host_settings_an_item_started_with() {
+        let store = Store::open_in_memory().expect("open");
+        let item = store.insert(&job(), Path::new("/logs")).expect("insert");
+        assert_eq!(store.host_config(item.id).expect("query"), None);
+        let host: HostConfig =
+            toml::from_str("name = \"a\"\nworkdir = \"~/q\"\nlock = { file = \"/tmp/l\" }")
+                .expect("host");
+        store.set_host_config(item.id, &host).expect("save");
+        assert_eq!(store.host_config(item.id).expect("query"), Some(host));
     }
 
     #[test]

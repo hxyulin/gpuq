@@ -230,6 +230,9 @@ pub struct HostStatus {
     pub error: Option<String>,
     pub holders: Vec<LockHolder>,
     pub gpus: Vec<Gpu>,
+    /// The host left the config; it stays listed until its work ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// A queued item with its place in the dispatch order.
@@ -239,6 +242,18 @@ pub struct QueueEntry {
     pub item: Item,
     /// How many GPUs in the fleet match the item's requirements.
     pub eligible: usize,
+    /// No configured GPU matches, so the item cannot start until the config changes.
+    pub unplaceable: bool,
+}
+
+/// What a config reload changed, from `POST /api/reload`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadReport {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+    /// Changes that need more than a reload, such as a new `ssh` command.
+    pub notes: Vec<String>,
 }
 
 /// Everything the UI and `gpuq status` show, from `/api/status`.

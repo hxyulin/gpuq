@@ -315,3 +315,7 @@ Dependencies beyond tokio, axum, serde and clap:
   shares hyper with axum.
 - `base64` encodes job scripts for the host.
 - `toml`, `thiserror`, `anyhow` and `tracing` round out the list.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

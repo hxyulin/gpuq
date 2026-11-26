@@ -524,7 +524,7 @@ impl<B: Backend> Coordinator<B> {
             for gpu in gpus {
                 let idle = live
                     .and_then(|s| s.gpus.iter().find(|g| g.uuid == gpu.uuid))
-                    .is_some_and(|g| g.procs.is_empty());
+                    .is_some_and(|g| g.procs.iter().all(|p| host.ignores(&p.name)));
                 fleet.push(FleetGpu {
                     host,
                     gpu,

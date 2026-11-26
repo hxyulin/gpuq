@@ -161,6 +161,7 @@ mod tests {
             alias: None,
             workdir: "~/q".into(),
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            ignore_procs: Vec::new(),
             lock: LockConfig {
                 file: "/tmp/lock".into(),
                 wrapper: None,

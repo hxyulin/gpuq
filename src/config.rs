@@ -33,6 +33,10 @@ pub struct HostConfig {
     #[serde(default)]
     pub tags: Vec<String>,
     pub lock: LockConfig,
+    /// GPU processes that don't make the GPU busy, such as a desktop
+    /// compositor, by executable name.
+    #[serde(default)]
+    pub ignore_procs: Vec<String>,
 }
 
 /// How work on a host takes the host lock.
@@ -52,6 +56,15 @@ impl HostConfig {
     #[must_use]
     pub fn alias(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Returns true if a GPU process named `name` (a path, possibly with
+    /// arguments) is listed in `ignore_procs`.
+    #[must_use]
+    pub fn ignores(&self, name: &str) -> bool {
+        let exe = name.split_whitespace().next().unwrap_or_default();
+        let base = exe.rsplit('/').next().unwrap_or_default();
+        self.ignore_procs.iter().any(|p| p == base)
     }
 
     /// Returns true if `selector` names this host or one of its tags.
@@ -206,11 +219,21 @@ mod tests {
             workdir = "~/q"
             tags = ["fast"]
             lock = { file = "/tmp/l" }
+            [[host]]
+            name = "b"
+            workdir = "~/q"
+            lock = { file = "/tmp/l" }
+            ignore_procs = ["kwin_wayland"]
         "#;
         let config: Config = toml::from_str(text).expect("parses");
         let host = &config.hosts[0];
         assert_eq!(host.alias(), "a");
+        assert!(!host.ignores("/usr/bin/kwin_wayland"));
         assert!(host.matches("fast"));
         assert!(!host.matches("slow"));
+        let b = &config.hosts[1];
+        assert!(b.ignores("/usr/bin/kwin_wayland"));
+        assert!(b.ignores("kwin_wayland --xwayland"));
+        assert!(!b.ignores("/usr/bin/python3"));
     }
 }

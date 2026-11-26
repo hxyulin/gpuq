@@ -12,6 +12,8 @@ alias = "orchid.example"       # ssh alias; defaults to name
 workdir = "~/.cache/gpuq"      # job files and logs on the host
 tags = ["home", "sm120"]
 lock = { file = "~/.cache/gpu.lock" }
+# GPU processes that don't block dispatch, such as the desktop compositor.
+ignore_procs = ["Xorg", "kwin_wayland", "gnome-shell"]
 
 # A rented box whose lock is taken through a wrapper script. The wrapper must
 # run its arguments as a command while it holds the lock, for example

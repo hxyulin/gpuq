@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use gpuq::api::Reads;
 use gpuq::config::{Config, HostConfig, LockConfig};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::{Backend, Files, HostError, Launch, Mode, Poll, Probe};
@@ -165,6 +166,7 @@ fn host(name: &str, tags: &[&str]) -> HostConfig {
         alias: None,
         workdir: "~/gpuq".into(),
         tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        ignore_procs: Vec::new(),
         lock: LockConfig {
             file: "/tmp/gpu.lock".into(),
             wrapper: None,
@@ -191,6 +193,10 @@ const TIMING: Timing = Timing {
 /// Starts a coordinator over `fake` with hosts `a` (`sm_120`, 32 GiB) and
 /// `b` (`sm_89`, 24 GiB), keeping its database in `dir`.
 fn start(fake: &Fake, dir: &std::path::Path) -> Router {
+    start_with(fake, dir, Reads::Token)
+}
+
+fn start_with(fake: &Fake, dir: &std::path::Path, reads: Reads) -> Router {
     let config = Config {
         probe_secs: 1,
         ssh: vec!["ssh".into()],
@@ -200,7 +206,7 @@ fn start(fake: &Fake, dir: &std::path::Path) -> Router {
     let coord =
         Coordinator::new(fake.clone(), config, store, dir.join("logs"), TIMING).expect("coord");
     coord.start().expect("start");
-    gpuq::api::router(coord, TOKEN.into())
+    gpuq::api::router(coord, TOKEN.into(), reads)
 }
 
 fn fleet() -> Fake {
@@ -211,11 +217,12 @@ fn fleet() -> Fake {
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
-    let mut req = Request::builder().method(method).uri(uri);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {TOKEN}"));
     if method == "POST" {
-        req = req
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("content-type", "application/json");
+        req = req.header("content-type", "application/json");
     }
     let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
     let resp = app
@@ -295,20 +302,55 @@ async fn job_runs_and_reports_exit_code_and_log() {
     );
 }
 
-#[tokio::test]
-async fn writes_need_the_token() {
-    let fake = fleet();
-    let app = start(&fake, &scratch("token"));
+async fn status_without_token(app: &Router, method: &str, uri: &str) -> StatusCode {
     let req = Request::builder()
-        .method("POST")
-        .uri("/api/jobs")
+        .method(method)
+        .uri(uri)
         .header("content-type", "application/json")
         .body(Body::from(json!({"command": "true"}).to_string()))
         .expect("request");
-    let resp = app.clone().oneshot(req).await.expect("response");
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let (status, _) = call(&app, "GET", "/api/status", None).await;
-    assert_eq!(status, StatusCode::OK);
+    app.clone().oneshot(req).await.expect("response").status()
+}
+
+#[tokio::test]
+async fn token_guards_writes_and_optionally_reads() {
+    let fake = fleet();
+    let guarded = start(&fake, &scratch("token"));
+    assert_eq!(
+        status_without_token(&guarded, "POST", "/api/jobs").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_without_token(&guarded, "GET", "/api/status").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_without_token(&guarded, "GET", "/api/items/1/log").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_without_token(&guarded, "GET", "/").await,
+        StatusCode::OK
+    );
+    let with_query = format!("/api/status?token={TOKEN}");
+    assert_eq!(
+        status_without_token(&guarded, "GET", &with_query).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_without_token(&guarded, "GET", "/api/status?token=wrong").await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let open = start_with(&fleet(), &scratch("open"), Reads::Open);
+    assert_eq!(
+        status_without_token(&open, "GET", "/api/status").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_without_token(&open, "POST", "/api/jobs").await,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]

@@ -98,6 +98,7 @@ function askToken() {
   token = t.trim();
   try { localStorage.setItem("gpuq-token", token); } catch (_) {}
   $("unlock").hidden = true;
+  connect();
   return true;
 }
 
@@ -188,7 +189,7 @@ function toggleLog(id) {
 
 async function streamLog(id, pre, signal) {
   try {
-    const r = await fetch(`/api/items/${id}/log?follow=true`, { signal });
+    const r = await fetch(`/api/items/${id}/log?follow=true`, { signal, headers: authHeaders() });
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let text = "";
@@ -280,10 +281,22 @@ document.addEventListener("click", (e) => {
   }
 });
 
-function connect() {
-  const es = new EventSource("/api/events");
-  es.addEventListener("status", (e) => { $("dot").classList.add("live"); render(JSON.parse(e.data)); });
-  es.onerror = () => $("dot").classList.remove("live");
+const authHeaders = () => (token ? { authorization: "Bearer " + token } : {});
+
+let source = null;
+// Reads may need the token too; check before opening the event stream,
+// whose errors don't say why.
+async function connect() {
+  if (source) source.close();
+  const r = await fetch("/api/status", { headers: authHeaders() }).catch(() => null);
+  if (r && r.status === 401) {
+    $("unlock").hidden = false;
+    return;
+  }
+  if (r && r.ok) render(await r.json());
+  source = new EventSource("/api/events" + (token ? "?token=" + encodeURIComponent(token) : ""));
+  source.addEventListener("status", (e) => { $("dot").classList.add("live"); render(JSON.parse(e.data)); });
+  source.onerror = () => $("dot").classList.remove("live");
 }
 connect();
 </script>

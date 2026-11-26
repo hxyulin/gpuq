@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use gpuq::api::Reads;
 use gpuq::config::{self, Config};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::Ssh;
@@ -85,6 +86,11 @@ struct ServeArgs {
     /// Database, logs and token.
     #[arg(long, env = "GPUQ_STATE", default_value_os_t = config::default_state_dir())]
     state: PathBuf,
+    /// Serve status and logs without the token. Writes still need it. For
+    /// local development only: requests through a proxy such as Tailscale
+    /// Serve arrive from loopback too.
+    #[arg(long)]
+    open_reads: bool,
 }
 
 fn main() -> ExitCode {
@@ -143,11 +149,24 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let hosts = config.hosts.len();
     let coord = Coordinator::new(backend, config, store, logs_dir, timing)?;
     coord.start()?;
-    let app = gpuq::api::router(coord, token);
+    let reads = if args.open_reads {
+        Reads::Open
+    } else {
+        Reads::Token
+    };
+    let app = gpuq::api::router(coord, token, reads);
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listening on {}", args.listen))?;
-    tracing::info!("serving {hosts} hosts on http://{}", args.listen);
+    tracing::info!(
+        "serving {hosts} hosts on http://{}; reads {}",
+        args.listen,
+        if reads == Reads::Token {
+            "need the token"
+        } else {
+            "are open"
+        }
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

@@ -124,8 +124,20 @@ impl Client {
         Ok(Self { base, token, http })
     }
 
+    /// Starts a GET request carrying the token, if there is one.
+    fn authed_get(&self, url: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(url);
+        match &self.token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        }
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let resp = self.http.get(format!("{}{path}", self.base)).send().await;
+        let resp = self
+            .authed_get(&format!("{}{path}", self.base))
+            .send()
+            .await;
         decode(self.check_connect(resp)?).await
     }
 
@@ -278,7 +290,7 @@ async fn stream_log(client: &Client, id: ItemId) -> Result<()> {
             "{}/api/items/{id}/log?follow=true&offset={offset}",
             client.base
         );
-        if let Ok(resp) = client.http.get(&url).send().await
+        if let Ok(resp) = client.authed_get(&url).send().await
             && resp.status().is_success()
         {
             let mut body = resp.bytes_stream();
@@ -292,7 +304,7 @@ async fn stream_log(client: &Client, id: ItemId) -> Result<()> {
             Ok(item) if item.state.is_terminal() => {
                 // Pick up anything written between the last chunk and the end.
                 let url = format!("{}/api/items/{id}/log?offset={offset}", client.base);
-                if let Ok(resp) = client.http.get(&url).send().await
+                if let Ok(resp) = client.authed_get(&url).send().await
                     && let Ok(rest) = resp.bytes().await
                 {
                     stdout.write_all(&rest)?;
@@ -424,21 +436,58 @@ pub async fn logs(client: &Client, id: ItemId, follow: bool) -> Result<ExitCode>
     }
     client.item(id).await?;
     let resp = client
-        .http
-        .get(format!("{}/api/items/{id}/log", client.base))
+        .authed_get(&format!("{}/api/items/{id}/log", client.base))
         .send()
         .await?;
     std::io::stdout().write_all(&resp.bytes().await?)?;
     Ok(ExitCode::SUCCESS)
 }
 
+/// The Tailscale CLI inside the macOS app, used when `tailscale` is not on PATH.
+const TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
 pub fn url(client: &Client) -> Result<ExitCode> {
     let token = client
         .token
         .as_deref()
         .context("no token: set GPUQ_TOKEN or run on the coordinator's machine")?;
-    println!("{}/#token={token}", client.base);
+    let base = std::env::var("GPUQ_PUBLIC_URL")
+        .ok()
+        .or_else(|| serve_url(&client.base))
+        .unwrap_or_else(|| client.base.clone());
+    println!("{}/#token={token}", base.trim_end_matches('/'));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Returns the Tailscale Serve URL that proxies to `local`, if any.
+fn serve_url(local: &str) -> Option<String> {
+    let port = local.rsplit(':').next()?.trim_end_matches('/');
+    let output = ["tailscale", TAILSCALE_APP_CLI].iter().find_map(|cli| {
+        std::process::Command::new(cli)
+            .args(["serve", "status", "--json"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    })?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    serve_target(&status, port)
+}
+
+/// Finds a Serve web handler that proxies to a local `port`.
+fn serve_target(status: &serde_json::Value, port: &str) -> Option<String> {
+    let web = status.get("Web")?.as_object()?;
+    web.iter().find_map(|(host_port, site)| {
+        let handlers = site.get("Handlers")?.as_object()?;
+        let proxies_to_us = handlers.values().any(|h| {
+            h.get("Proxy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| {
+                    p.trim_end_matches('/').ends_with(&format!(":{port}")) || p == port
+                })
+        });
+        let host = host_port.strip_suffix(":443").unwrap_or(host_port);
+        proxies_to_us.then(|| format!("https://{host}"))
+    })
 }
 
 pub async fn status(client: &Client, json: bool) -> Result<ExitCode> {
@@ -574,4 +623,25 @@ fn age(now: i64, since: i64) -> String {
 #[expect(clippy::cast_precision_loss, reason = "display only")]
 fn mib_to_gib(mib: u64) -> f64 {
     mib as f64 / 1024.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_serve_url_for_our_port() {
+        let status = serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {
+                "box.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:7733"}}}
+            }
+        });
+        assert_eq!(
+            serve_target(&status, "7733").as_deref(),
+            Some("https://box.example.ts.net")
+        );
+        assert_eq!(serve_target(&status, "8080"), None);
+        assert_eq!(serve_target(&serde_json::json!({}), "7733"), None);
+    }
 }

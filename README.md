@@ -20,16 +20,79 @@ cp config.example.toml ~/.config/gpuq/hosts.toml   # then edit it
 gpuq serve
 ```
 
-`gpuq serve` listens on `127.0.0.1:7733`. To reach the UI from a phone or
-another machine, listen on a private-network address, such as
-`gpuq serve --listen 10.0.0.5:7733`, and open the link that `gpuq url` prints.
-That link carries the token, which the page stores.
+`gpuq serve` listens on `127.0.0.1:7733`.
 
 On first start the coordinator writes a random token to
-`~/.local/state/gpuq/token`. Requests that change state need it. The CLI reads
-it from `GPUQ_TOKEN` or from that file, and finds the server through `GPUQ_URL`
+`~/.local/state/gpuq/token`. Every API request needs it, reads included, so
+job commands and logs stay private on a shared network. `--open-reads` serves
+reads without the token, for local development only. The CLI reads the token
+from `GPUQ_TOKEN` or from that file, and finds the server through `GPUQ_URL`
 (default `http://127.0.0.1:7733`). The database (`gpuq.db`) and the job logs
 (`logs/`) live in the same directory.
+
+`gpuq url` prints the UI address with the token. Opening it once stores the
+token in the browser.
+
+### Reaching the UI over Tailscale
+
+Keep `gpuq serve` on loopback and let Tailscale Serve proxy it to the tailnet
+over HTTPS:
+
+```sh
+tailscale serve --bg 7733    # macOS app: /Applications/Tailscale.app/Contents/MacOS/Tailscale
+```
+
+Serve keeps this setting across restarts. Don't use Funnel, which makes the
+page public. Requests through Serve arrive from loopback, which is why reads
+need the token whatever the listen address. When Serve proxies the
+coordinator's port, `gpuq url` prints the tailnet HTTPS address; set
+`GPUQ_PUBLIC_URL` to override it.
+
+### Starting at login on macOS
+
+A launchd user agent starts `gpuq serve` at login and restarts it if it exits.
+Save this as `~/Library/LaunchAgents/dev.gpuq.serve.plist`, with your home
+directory in place of `/Users/me`, since launchd doesn't expand `~`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.gpuq.serve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/me/.cargo/bin/gpuq</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/me/.local/state/gpuq/serve.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/me/.local/state/gpuq/serve.log</string>
+</dict>
+</plist>
+```
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.gpuq.serve.plist
+launchctl kickstart -k gui/$(id -u)/dev.gpuq.serve   # restart, e.g. after cargo install
+launchctl bootout gui/$(id -u)/dev.gpuq.serve        # stop and unload
+```
+
+The agent runs `ssh` without your shell's environment. Keys need to come
+from `~/.ssh/config` or the macOS ssh-agent, which launchd agents can use.
 
 ## Config
 
@@ -42,6 +105,7 @@ alias = "orchid.example"       # ssh alias; defaults to name
 workdir = "~/.cache/gpuq"      # job files on the host
 tags = ["home", "sm120"]
 lock = { file = "~/.cache/gpu.lock" }
+ignore_procs = ["kwin_wayland"]   # GPU processes that don't block dispatch
 
 [[host]]
 name = "juniper"
@@ -55,6 +119,11 @@ lock = { file = "/workspace/gpu.lock", wrapper = "/workspace/hold.sh" }
 - A top-level `ssh = ["ssh", "-o", "BatchMode=yes"]` replaces the command
   used to reach hosts; the default adds `BatchMode=yes` and
   `ConnectTimeout=10`.
+- Remote scripts reach the host as `sh -s` on stdin, so a non-POSIX login
+  shell such as fish works.
+- `ignore_procs` lists GPU processes, by executable name, that don't make a
+  GPU busy, such as a desktop compositor. Every other process blocks
+  dispatch.
 - `lock.file` is the host lock. The coordinator reads its holders from
   `/proc/locks`, without taking it.
 - Without `lock.wrapper`, work runs as `flock <file> <command>`. With it, work
@@ -78,8 +147,8 @@ gpuq prio 12 5                     # higher runs first
 command's status: 124 when the time limit stopped it, 130 when it was
 cancelled. Ctrl-C cancels the job; a second Ctrl-C leaves it running.
 
-The command is joined with spaces and run by the host user's shell in the
-home directory, like an `ssh host '<command>'` command. Use `--cwd` to start
+The command is joined with spaces and run by `bash` (`sh` if the host has no
+bash) in the home directory, whatever the host user's login shell is. Use `--cwd` to start
 elsewhere. The job sees `CUDA_VISIBLE_DEVICES` set to its GPU's UUID and
 `GPUQ_JOB` set to its job directory name.
 
@@ -165,7 +234,8 @@ seconds later. A time limit runs the command under `timeout`.
 
 ## API
 
-Reads are open. Writes need `Authorization: Bearer <token>`.
+Every request needs `Authorization: Bearer <token>`, or a `token` query
+parameter for `EventSource`. Only the page at `/` is served without it.
 
 | Method and path | Purpose |
 |---|---|

@@ -324,7 +324,8 @@ fn launch_script(host: &HostConfig, launch: &Launch) -> String {
                  date +%s > \"$D/started\"\n\
                  cd {cwd} || exit 126\n\
                  export CUDA_VISIBLE_DEVICES={uuid} GPUQ_JOB={dir}\n\
-                 exec {timeout}\"${{SHELL:-/bin/sh}}\" \"$D/cmd.sh\"\n",
+                 SH=$(command -v bash || echo /bin/sh)\n\
+                 exec {timeout}\"$SH\" \"$D/cmd.sh\"\n",
                 uuid = quote(&launch.gpu_uuid),
                 dir = quote(&launch.dir),
             );
@@ -508,6 +509,7 @@ mod tests {
             alias: None,
             workdir: "~/.cache/gpuq".into(),
             tags: Vec::new(),
+            ignore_procs: Vec::new(),
             lock: LockConfig {
                 file: "~/.cache/gpu.lock".into(),
                 wrapper: wrapper.map(str::to_owned),

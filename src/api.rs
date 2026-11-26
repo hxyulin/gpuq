@@ -39,9 +39,21 @@ struct AppState<B> {
 
 type Shared<B> = Arc<AppState<B>>;
 
-/// Builds the router for `coord`, accepting `token` for changes.
-pub fn router<B: Backend>(coord: Coordinator<B>, token: String) -> Router {
+/// Who may read state through the API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// Anyone who can reach the server.
+    Open,
+    /// Only requests that carry the token, like writes.
+    Token,
+}
+
+/// Builds the router for `coord`. Writes always need `token`; reads need it
+/// when `reads` is [`Reads::Token`]. The page itself is always served, since
+/// it holds no data.
+pub fn router<B: Backend>(coord: Coordinator<B>, token: String, reads: Reads) -> Router {
     let state: Shared<B> = Arc::new(AppState { coord, token });
+    let auth = || middleware::from_fn_with_state(Arc::clone(&state), require_token::<B>);
     let writes = Router::new()
         .route("/api/jobs", post(submit_job::<B>))
         .route("/api/leases", post(submit_lease::<B>))
@@ -49,19 +61,21 @@ pub fn router<B: Backend>(coord: Coordinator<B>, token: String) -> Router {
         .route("/api/items/{id}/priority", post(priority::<B>))
         .route("/api/leases/{id}/renew", post(renew::<B>))
         .route("/api/leases/{id}/release", post(release::<B>))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_token::<B>,
-        ));
-    Router::new()
-        .route("/", get(|| async { Html(INDEX) }))
+        .route_layer(auth());
+    let mut read_routes = Router::new()
         .route("/api/status", get(status::<B>))
         .route("/api/events", get(events::<B>))
         .route("/api/items", get(items::<B>))
         .route("/api/items/{id}", get(item::<B>))
         .route("/api/items/{id}/events", get(item_events::<B>))
         .route("/api/items/{id}/wait", get(wait::<B>))
-        .route("/api/items/{id}/log", get(log::<B>))
+        .route("/api/items/{id}/log", get(log::<B>));
+    if reads == Reads::Token {
+        read_routes = read_routes.route_layer(auth());
+    }
+    Router::new()
+        .route("/", get(|| async { Html(INDEX) }))
+        .merge(read_routes)
         .merge(writes)
         .with_state(state)
 }
@@ -97,10 +111,18 @@ async fn require_token<B: Backend>(
     request: Request,
     next: Next,
 ) -> Response {
+    // EventSource cannot set headers, so a `token` query parameter also works.
+    let from_query = request.uri().query().and_then(|q| {
+        q.split('&')
+            .find_map(|pair| pair.strip_prefix("token="))
+            .map(str::to_owned)
+    });
     let given = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned)
+        .or(from_query)
         .unwrap_or_default();
     if constant_time_eq(given.as_bytes(), state.token.as_bytes()) {
         next.run(request).await

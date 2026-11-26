@@ -1,1 +1,291 @@
-<!doctype html><title>gpuq</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gpuq</title>
+<style>
+:root {
+  --bg: #f6f6f4; --card: #ffffff; --fg: #1d1d1b; --muted: #6b6b66; --line: #e2e2dd;
+  --bar: #e9e9e4; --load: #3b6fd8; --mem: #7a55c7; --ok: #2f8a4f; --warn: #b8741a; --bad: #c2412d;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141413; --card: #1e1e1c; --fg: #e8e8e3; --muted: #9a9a93; --line: #2f2f2c;
+    --bar: #2c2c29; --load: #6b9bff; --mem: #a888f0; --ok: #5cc27e; --warn: #e0a24a; --bad: #ef6f5a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 12px 16px 48px; }
+header { display: flex; align-items: center; gap: 10px; padding: 4px 0 12px; }
+header h1 { font-size: 18px; margin: 0; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+.dot.live { background: var(--ok); }
+header .spacer { flex: 1; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 22px 0 8px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.card.down { opacity: .6; }
+.card .top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.card .host { font-weight: 600; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.meter { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; margin-top: 8px; font-size: 12px; }
+.bar { height: 6px; background: var(--bar); border-radius: 3px; overflow: hidden; }
+.bar i { display: block; height: 100%; }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.line { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.held { color: var(--warn); }
+.err { color: var(--bad); }
+.rows { background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.row { display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.row:first-child { border-top: 0; }
+.row .id { font-family: var(--mono); color: var(--muted); min-width: 3ch; }
+.row .what { flex: 1 1 240px; min-width: 0; }
+.row .cmd { font-family: var(--mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.row .meta { font-size: 12px; color: var(--muted); }
+.row .acts { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+.chip { font-size: 11px; border: 1px solid var(--line); border-radius: 10px; padding: 0 6px; color: var(--muted); white-space: nowrap; }
+button { font: inherit; font-size: 12px; background: transparent; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button.stop { color: var(--bad); }
+.prio { font-family: var(--mono); min-width: 2ch; text-align: center; }
+pre.log { margin: 0; padding: 8px 12px; max-height: 320px; overflow: auto; background: var(--bg); border-top: 1px solid var(--line); font: 12px/1.35 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.state-exited-ok { color: var(--ok); }
+.state-bad { color: var(--bad); }
+.empty { padding: 10px 12px; color: var(--muted); }
+@media (max-width: 520px) {
+  .row .acts { margin-left: 0; }
+  .grid { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>gpuq</h1>
+    <span id="dot" class="dot" title="live updates"></span>
+    <span class="spacer"></span>
+    <button id="unlock" hidden>Enter token</button>
+  </header>
+  <div id="gpus" class="grid"></div>
+  <h2>Running</h2>
+  <div id="active" class="rows"></div>
+  <h2>Queue</h2>
+  <div id="queue" class="rows"></div>
+  <h2>Recent</h2>
+  <div id="recent" class="rows"></div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+let token = null;
+try {
+  const m = location.hash.match(/token=([0-9a-f]+)/);
+  if (m) { localStorage.setItem("gpuq-token", m[1]); history.replaceState(null, "", location.pathname); }
+  token = localStorage.getItem("gpuq-token");
+} catch (_) {}
+$("unlock").hidden = !!token;
+$("unlock").onclick = () => askToken();
+
+function askToken() {
+  const t = prompt("Token (gpuq url prints a link with it)");
+  if (!t) return false;
+  token = t.trim();
+  try { localStorage.setItem("gpuq-token", token); } catch (_) {}
+  $("unlock").hidden = true;
+  return true;
+}
+
+async function post(path, body) {
+  if (!token && !askToken()) return;
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + token },
+    body: JSON.stringify(body ?? {}),
+  });
+  if (r.status === 401) { token = null; $("unlock").hidden = false; alert("Wrong token"); return; }
+  if (!r.ok) { const e = await r.json().catch(() => ({})); alert(e.error || r.statusText); }
+}
+
+function dur(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h" + String(Math.floor(s % 3600 / 60)).padStart(2, "0") + "m";
+  return Math.floor(s / 86400) + "d" + Math.floor(s % 86400 / 3600) + "h";
+}
+const gib = (m) => (m / 1024).toFixed(1);
+const pct = (a, b) => (b ? Math.min(100, (100 * a) / b) : 0);
+
+function what(it) {
+  const head = [it.label ? `<b>${esc(it.label)}</b>` : "", it.agent ? `<span class="chip">${esc(it.agent)}</span>` : ""].filter(Boolean).join(" ");
+  const body = it.kind === "lease"
+    ? `<span class="cmd">lease ${dur(it.lease_secs || 0)}</span>`
+    : `<span class="cmd" title="${esc(it.command)}">${esc(it.command)}</span>`;
+  return `<div class="what">${head ? `<div>${head}</div>` : ""}${body}</div>`;
+}
+
+function reqChips(r) {
+  const out = [];
+  (r.caps || []).forEach((c) => out.push(c));
+  if (r.min_mem_mib) out.push("≥" + gib(r.min_mem_mib) + " GiB");
+  (r.hosts || []).forEach((h) => out.push(h));
+  return out.map((c) => `<span class="chip">${esc(c)}</span>`).join(" ");
+}
+
+function renderGpus(st) {
+  const onHost = {};
+  st.active.forEach((it) => { if (!it.lease_id) onHost[it.host] = it; });
+  const cards = [];
+  for (const h of st.hosts) {
+    const down = !!h.error || !h.seen_at;
+    const mine = onHost[h.name];
+    // Our own job's flock shows as the job line instead.
+    const foreign = h.holders.filter((x) => !(mine && x.cmd.includes(`/jobs/${mine.id}-`)));
+    const lock = foreign.length
+      ? `<div class="line held">lock: ${foreign.map((x) => esc(x.pid + " " + x.cmd)).join("<br>")}</div>`
+      : "";
+    const job = mine
+      ? `<div class="line">#${mine.id} ${esc(mine.label || mine.command || "lease")} <span class="muted">${esc(mine.agent || "")} · ${mine.state}</span></div>`
+      : "";
+    const err = h.error ? `<div class="line err">${esc(h.error)}</div>` : !h.seen_at ? `<div class="line muted">probing…</div>` : "";
+    const gpus = h.gpus.length ? h.gpus : [null];
+    for (const g of gpus) {
+      if (!g) { cards.push(`<div class="card down"><div class="top"><span class="host">${esc(h.name)}</span></div>${err}</div>`); continue; }
+      const procs = g.procs.map((p) => `<div class="mono muted">${p.pid} ${esc(p.name)}${p.mem_mib != null ? " · " + gib(p.mem_mib) + " GiB" : ""}</div>`).join("");
+      cards.push(`<div class="card${down ? " down" : ""}">
+        <div class="top"><span class="host">${esc(h.name)}${h.gpus.length > 1 ? " · " + g.index : ""}</span><span class="muted small">${esc(g.cap)}</span></div>
+        <div class="muted small">${esc(g.name)}</div>
+        <div class="meter">
+          <div class="bar"><i style="width:${g.util_pct ?? 0}%;background:var(--load)"></i></div><span>${g.util_pct ?? "–"}%</span>
+          <div class="bar"><i style="width:${pct(g.mem_used_mib, g.mem_total_mib)}%;background:var(--mem)"></i></div><span>${gib(g.mem_used_mib)} / ${gib(g.mem_total_mib)} GiB</span>
+        </div>
+        <div class="line muted">${g.power_w != null ? Math.round(g.power_w) + " W" : ""}</div>
+        ${err}${lock}${job}${procs ? `<div class="line">${procs}</div>` : ""}
+      </div>`);
+    }
+  }
+  setHtml($("gpus"), cards.join("") || `<div class="muted">No hosts configured.</div>`);
+}
+
+// Log panes outlive re-renders: each is moved back under its row.
+const logs = new Map();
+
+function toggleLog(id) {
+  if (logs.has(id)) { logs.get(id).ctl.abort(); logs.get(id).pre.remove(); logs.delete(id); render(last); return; }
+  const pre = document.createElement("pre");
+  pre.className = "log";
+  const ctl = new AbortController();
+  logs.set(id, { pre, ctl });
+  streamLog(id, pre, ctl.signal);
+  render(last);
+}
+
+async function streamLog(id, pre, signal) {
+  try {
+    const r = await fetch(`/api/items/${id}/log?follow=true`, { signal });
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let text = "";
+    let first = true;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += dec.decode(value, { stream: true });
+      if (text.length > 200000) text = text.slice(-150000);
+      const stick = first || pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+      first = false;
+      pre.textContent = text;
+      if (stick) pre.scrollTop = pre.scrollHeight;
+    }
+  } catch (_) {}
+}
+
+// Replacing unchanged markup would swallow clicks that span an update.
+function setHtml(el, html) {
+  if (el._html === html) return false;
+  el._html = html;
+  el.innerHTML = html;
+  return true;
+}
+
+function rows(el, items, row) {
+  if (!setHtml(el, items.length ? items.map(row).join("") : `<div class="empty">–</div>`)) return;
+  for (const [id, l] of logs) {
+    const anchor = el.querySelector(`[data-log="${id}"]`);
+    if (anchor) anchor.after(l.pre);
+  }
+}
+
+function renderActive(st) {
+  rows($("active"), st.active, (it) => {
+    const since = it.started_at || it.submitted_at;
+    const left = it.expires_at ? ` · ${dur(it.expires_at - st.now)} left` : "";
+    const stop = it.kind === "lease"
+      ? `<button class="stop" data-act="release" data-id="${it.id}">Release</button>`
+      : `<button class="stop" data-act="cancel" data-id="${it.id}">Cancel</button>`;
+    const logBtn = it.kind === "job" ? `<button data-act="log" data-id="${it.id}">${logs.has(it.id) ? "Hide" : "Log"}</button>` : "";
+    return `<div class="row" data-log="${it.id}">
+      <span class="id">${it.id}</span>${what(it)}
+      <span class="meta">${esc(it.host)}${it.lease_id ? " · in #" + it.lease_id : ""} · ${it.state === "starting" ? "waiting for lock" : dur(st.now - since)}${left}</span>
+      <span class="acts">${logBtn}${stop}</span></div>`;
+  });
+}
+
+function renderQueue(st) {
+  rows($("queue"), st.queue, (it) => `<div class="row">
+      <span class="id">${it.id}</span>${what(it)}
+      <span class="meta">${reqChips(it.req)} fits ${it.eligible} · ${dur(st.now - it.submitted_at)}${it.est_secs ? " · ~" + dur(it.est_secs) : ""}</span>
+      <span class="acts">
+        <button data-act="prio" data-id="${it.id}" data-p="${it.priority - 1}">−</button>
+        <span class="prio">${it.priority}</span>
+        <button data-act="prio" data-id="${it.id}" data-p="${it.priority + 1}">+</button>
+        <button class="stop" data-act="cancel" data-id="${it.id}">Cancel</button>
+      </span></div>`);
+}
+
+function renderRecent(st) {
+  rows($("recent"), st.recent, (it) => {
+    const ok = it.state === "exited" && it.exit_code === 0 || it.state === "released" || it.state === "expired";
+    const result = it.state === "exited" ? "exit " + it.exit_code : it.state.replace("_", " ");
+    const logBtn = it.kind === "job" ? `<button data-act="log" data-id="${it.id}">${logs.has(it.id) ? "Hide" : "Log"}</button>` : "";
+    return `<div class="row" data-log="${it.id}">
+      <span class="id">${it.id}</span>${what(it)}
+      <span class="meta"><span class="${ok ? "state-exited-ok" : "state-bad"}">${esc(result)}</span> · ${esc(it.host || "")} · ${dur(st.now - (it.ended_at || it.submitted_at))} ago</span>
+      <span class="acts">${logBtn}</span></div>`;
+  });
+}
+
+let last = null;
+function render(st) {
+  if (!st) return;
+  last = st;
+  renderGpus(st); renderActive(st); renderQueue(st); renderRecent(st);
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  const id = Number(b.dataset.id);
+  switch (b.dataset.act) {
+    case "log": toggleLog(id); break;
+    case "cancel": if (confirm(`Cancel #${id}?`)) post(`/api/items/${id}/cancel`); break;
+    case "release": post(`/api/leases/${id}/release`); break;
+    case "prio": post(`/api/items/${id}/priority`, { priority: Number(b.dataset.p) }); break;
+  }
+});
+
+function connect() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("status", (e) => { $("dot").classList.add("live"); render(JSON.parse(e.data)); });
+  es.onerror = () => $("dot").classList.remove("live");
+}
+connect();
+</script>
+</body>
+</html>

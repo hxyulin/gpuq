@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod host;
 pub mod model;
 pub mod reconcile;
+pub mod shell;
 pub mod smi;
 pub mod store;
 pub mod units;

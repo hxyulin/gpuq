@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -26,6 +27,7 @@ use tokio_stream::wrappers::WatchStream;
 use crate::coordinator::{Coordinator, Error, Until};
 use crate::host::Backend;
 use crate::model::{ItemId, JobRequest, LeaseRequest, PriorityRequest, RenewRequest};
+use crate::shell::{self, ShellSettings};
 
 /// The built UI. `web/dist` is committed, so a build needs no Node.
 static DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web/dist");
@@ -39,6 +41,7 @@ const LOG_READ: usize = 64 * 1024;
 struct AppState<B> {
     coord: Coordinator<B>,
     token: String,
+    shell: Option<ShellSettings>,
 }
 
 type Shared<B> = Arc<AppState<B>>;
@@ -55,18 +58,21 @@ pub enum Reads {
 /// How the API serves requests.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Needed for writes, and for reads under [`Reads::Token`].
+    /// Needed for writes, for the shell, and for reads under [`Reads::Token`].
     pub token: String,
     pub reads: Reads,
+    /// Serve the remote shell at `/api/shell`; `None` leaves the route out.
+    pub shell: Option<ShellSettings>,
 }
 
 impl Settings {
-    /// Reads need the token.
+    /// Reads need the token and the shell is off.
     #[must_use]
     pub fn new(token: String) -> Self {
         Self {
             token,
             reads: Reads::Token,
+            shell: None,
         }
     }
 }
@@ -74,8 +80,17 @@ impl Settings {
 /// Builds the router for `coord`. The UI's files are always served, since
 /// they hold no data.
 pub fn router<B: Backend>(coord: Coordinator<B>, settings: Settings) -> Router {
-    let Settings { token, reads } = settings;
-    let state: Shared<B> = Arc::new(AppState { coord, token });
+    let Settings {
+        token,
+        reads,
+        shell,
+    } = settings;
+    let shell_on = shell.is_some();
+    let state: Shared<B> = Arc::new(AppState {
+        coord,
+        token,
+        shell,
+    });
     let auth = || middleware::from_fn_with_state(Arc::clone(&state), require_token::<B>);
     let writes = Router::new()
         .route("/api/jobs", post(submit_job::<B>))
@@ -99,11 +114,16 @@ pub fn router<B: Backend>(coord: Coordinator<B>, settings: Settings) -> Router {
     if reads == Reads::Token {
         read_routes = read_routes.route_layer(auth());
     }
-    Router::new()
-        .merge(read_routes)
-        .merge(writes)
-        .fallback(get(asset))
-        .with_state(state)
+    let mut app = Router::new().merge(read_routes).merge(writes);
+    if shell_on {
+        // The shell needs the token whatever `reads` says.
+        app = app.merge(
+            Router::new()
+                .route("/api/shell", get(shell_socket::<B>))
+                .route_layer(auth()),
+        );
+    }
+    app.fallback(get(asset)).with_state(state)
 }
 
 /// Serves a file of the built UI: `/` is `index.html`, and the hashed files
@@ -135,7 +155,7 @@ async fn asset(uri: axum::http::Uri) -> Response {
 }
 
 /// Scripts and styles come only from the binary, and no other site may frame
-/// the page, whose buttons cancel work.
+/// the page, whose buttons cancel work and open shells.
 const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; \
     connect-src 'self' ws: wss:; img-src 'self'; frame-ancestors 'none'";
 
@@ -210,7 +230,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn full_status<B: Backend>(s: &AppState<B>) -> Result<crate::model::Status, Error> {
-    s.coord.status()
+    let mut status = s.coord.status()?;
+    status.shell = s.shell.is_some();
+    Ok(status)
 }
 
 async fn status<B: Backend>(State(s): State<Shared<B>>) -> ApiResult<crate::model::Status> {
@@ -226,6 +248,44 @@ async fn event_log<B: Backend>(
     Query(q): Query<ItemsQuery>,
 ) -> ApiResult<Vec<crate::model::LogEntry>> {
     Ok(Json(s.coord.log(q.limit.min(1000))?))
+}
+
+#[derive(Deserialize)]
+struct ShellQuery {
+    host: String,
+}
+
+/// Upgrades to a shell session on a configured host. The token was checked
+/// by the middleware; this checks the origin and the host first.
+async fn shell_socket<B: Backend>(
+    State(s): State<Shared<B>>,
+    Query(q): Query<ShellQuery>,
+    request: Request,
+) -> Response {
+    let refuse = |code: StatusCode, error: String| {
+        (code, Json(serde_json::json!({ "error": error }))).into_response()
+    };
+    let Some(settings) = s.shell.clone() else {
+        return refuse(StatusCode::NOT_FOUND, "the shell is off".into());
+    };
+    let (mut parts, _) = request.into_parts();
+    if !shell::origin_allowed(&parts.headers) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "the Origin header must match the page's origin".into(),
+        );
+    }
+    let Some(host) = s.coord.config().host(&q.host).cloned() else {
+        return refuse(StatusCode::NOT_FOUND, format!("no host {:?}", q.host));
+    };
+    let client = shell::client_name(&parts);
+    match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => {
+            let coord = s.coord.clone();
+            ws.on_upgrade(move |socket| shell::session(coord, settings, socket, host, client))
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn events<B: Backend>(

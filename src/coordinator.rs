@@ -617,6 +617,7 @@ impl<B: Backend> Coordinator<B> {
             active,
             recent,
             probe_secs: self.probe_interval(&config).as_secs().max(1),
+            shell: false,
         })
     }
 

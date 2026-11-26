@@ -271,6 +271,9 @@ pub struct Status {
     /// Seconds between probes of each host, for judging how old `seen_at` is.
     #[serde(default)]
     pub probe_secs: u64,
+    /// Whether the coordinator serves the remote shell.
+    #[serde(default)]
+    pub shell: bool,
 }
 
 /// One probe's reading of a GPU.

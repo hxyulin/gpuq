@@ -12,7 +12,10 @@ use gpuq::api::{Reads, Settings};
 use gpuq::config::{Config, HostConfig, LockConfig};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::{Backend, Files, HostError, Launch, Mode, Poll, Probe};
-use gpuq::model::{Gpu, GpuHistory, GpuProc, Item, LockHolder, ReloadReport, State, Status};
+use gpuq::model::{
+    Gpu, GpuHistory, GpuProc, Item, LockHolder, LogEntry, ReloadReport, State, Status,
+};
+use gpuq::shell::ShellSettings;
 use gpuq::store::Store;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -820,6 +823,7 @@ async fn status_carries_the_probe_interval_and_history_grows() {
     let st = status_until(&app, |st| st.hosts.iter().all(|h| h.seen_at.is_some())).await;
     // The UI marks a host stale after three probe intervals.
     assert_eq!(st.probe_secs, 1);
+    assert!(!st.shell);
 
     fake.state().gpus.get_mut("a").expect("host a")[0].util_pct = Some(87);
     let mut history: Vec<GpuHistory> = Vec::new();
@@ -888,4 +892,224 @@ async fn serves_the_built_ui_and_its_assets() {
         .expect("request");
     let resp = app.clone().oneshot(req).await.expect("response");
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+// ----- Remote shell -----
+
+/// A stand-in for `ssh`: `sh -c <script>` gets `-tt` as `$0` and the host
+/// alias as `$1`.
+fn fake_ssh(script: &str) -> Vec<String> {
+    vec!["sh".into(), "-c".into(), script.into()]
+}
+
+fn shell_settings(script: &str, idle: Duration) -> Settings {
+    Settings {
+        shell: Some(ShellSettings {
+            ssh: fake_ssh(script),
+            idle,
+        }),
+        ..Settings::new(TOKEN.into())
+    }
+}
+
+async fn shell_status(
+    app: &Router,
+    uri: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> StatusCode {
+    let mut req = Request::builder()
+        .uri(uri)
+        .header("host", "127.0.0.1:7733")
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    if let Some(o) = origin {
+        req = req.header("origin", o);
+    }
+    let req = req.body(Body::empty()).expect("request");
+    app.clone().oneshot(req).await.expect("response").status()
+}
+
+#[tokio::test]
+async fn shell_is_off_by_default() {
+    let app = start(&fleet(), &scratch("shell-off"));
+    let origin = Some("http://127.0.0.1:7733");
+    assert_eq!(
+        shell_status(&app, "/api/shell?host=a", Some(TOKEN), origin).await,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!status(&app).await.shell);
+}
+
+#[tokio::test]
+async fn shell_needs_the_token_the_origin_and_a_configured_host() {
+    let fake = fleet();
+    let settings = Settings {
+        reads: Reads::Open,
+        ..shell_settings("true", Duration::from_secs(60))
+    };
+    let app = start_settings(&fake, &scratch("shell-guard"), settings);
+    let origin = Some("http://127.0.0.1:7733");
+    assert!(status(&app).await.shell);
+    // Open reads don't open the shell.
+    assert_eq!(
+        shell_status(&app, "/api/shell?host=a", None, origin).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        shell_status(&app, "/api/shell?host=a", Some("wrong"), origin).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        shell_status(&app, "/api/shell?host=a", Some(TOKEN), None).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        shell_status(
+            &app,
+            "/api/shell?host=a",
+            Some(TOKEN),
+            Some("https://evil.example")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        shell_status(&app, "/api/shell?host=elsewhere", Some(TOKEN), origin).await,
+        StatusCode::NOT_FOUND
+    );
+    // Without a real connection to upgrade, a request that passes every
+    // check fails only at the upgrade itself.
+    let passed = shell_status(&app, "/api/shell?host=a", Some(TOKEN), origin).await;
+    assert!(
+        ![
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND
+        ]
+        .contains(&passed),
+        "{passed}"
+    );
+}
+
+/// Serves `app` on a loopback port and returns its address.
+async fn serve_tcp(app: Router) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("serve");
+    });
+    addr
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open_shell(addr: std::net::SocketAddr, host: &str) -> Socket {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{addr}/api/shell?host={host}&token={TOKEN}")
+        .into_client_request()
+        .expect("request");
+    req.headers_mut()
+        .insert("origin", format!("http://{addr}").parse().expect("header"));
+    tokio_tungstenite::connect_async(req)
+        .await
+        .expect("upgrade")
+        .0
+}
+
+/// Reads terminal output until the server closes the socket; returns the
+/// output and the close reason.
+async fn read_until_close(socket: &mut Socket) -> (String, String) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut out = Vec::new();
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("shell answers within 10 s");
+        match msg {
+            Some(Ok(Message::Binary(b))) => out.extend_from_slice(&b),
+            Some(Ok(Message::Close(frame))) => {
+                let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                return (String::from_utf8_lossy(&out).into_owned(), reason);
+            }
+            Some(Ok(_)) => {}
+            other => panic!("socket ended without a close frame: {other:?}"),
+        }
+    }
+}
+
+async fn log_texts(app: &Router) -> Vec<String> {
+    let log: Vec<LogEntry> = json_call(app, "GET", "/api/log?limit=50", None).await;
+    log.into_iter().map(|e| e.text).collect()
+}
+
+#[tokio::test]
+async fn shell_session_runs_on_a_pty_and_is_logged() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let script = r#"[ -t 0 ] && echo "tty for $1"; read line; echo "got:$line""#;
+    let app = start_settings(
+        &fleet(),
+        &scratch("shell-run"),
+        shell_settings(script, Duration::from_secs(60)),
+    );
+    let addr = serve_tcp(app.clone()).await;
+    let mut socket = open_shell(addr, "a").await;
+    socket
+        .send(Message::Text(r#"{"cols":100,"rows":30}"#.into()))
+        .await
+        .expect("resize");
+    socket
+        .send(Message::Binary(b"ping\r".to_vec().into()))
+        .await
+        .expect("send");
+    let (out, reason) = read_until_close(&mut socket).await;
+    assert!(out.contains("tty for a"), "{out:?}");
+    assert!(out.contains("got:ping"), "{out:?}");
+    assert_eq!(reason, "the shell exited");
+
+    let log = log_texts(&app).await;
+    let opened = log
+        .iter()
+        .find(|t| t.starts_with("shell on a opened by 127.0.0.1:"));
+    assert!(opened.is_some(), "{log:?}");
+    assert!(
+        log.iter()
+            .any(|t| t.starts_with("shell on a opened by 127.0.0.1:")
+                && t.ends_with(": the shell exited")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn idle_shell_is_closed() {
+    let app = start_settings(
+        &fleet(),
+        &scratch("shell-idle"),
+        shell_settings("sleep 30", Duration::from_millis(300)),
+    );
+    let addr = serve_tcp(app.clone()).await;
+    let mut socket = open_shell(addr, "b").await;
+    let (_, reason) = read_until_close(&mut socket).await;
+    assert_eq!(reason, "idle timeout");
+    assert!(
+        log_texts(&app)
+            .await
+            .iter()
+            .any(|t| t.ends_with(": idle timeout"))
+    );
 }

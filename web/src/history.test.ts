@@ -30,6 +30,7 @@ function status(seenAt: number, util: number, error: string | null = null): Stat
     active: [],
     recent: [],
     probe_secs: 5,
+    shell: false,
   };
 }
 

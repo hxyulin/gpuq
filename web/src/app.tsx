@@ -1,3 +1,4 @@
+import type { ComponentType } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { check, getJson, getToken, post, setToken, withToken } from "./api";
 import { dur } from "./format";
@@ -8,6 +9,7 @@ import type { GpuHistory, Status } from "./types";
 import { Work } from "./work";
 
 type Theme = "auto" | "light" | "dark";
+type ShellProps = { host: string; onClose: () => void };
 
 function initialTheme(): Theme {
   try {
@@ -35,6 +37,9 @@ export function App() {
   const [, setTick] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [shell, setShell] = useState<{ host: string; Panel: ComponentType<ShellProps> } | null>(
+    null,
+  );
   const history = useRef<History>(new Map());
   const live = useRef<Live | null>(null);
   const lastStatus = useRef<Status | null>(null);
@@ -101,6 +106,11 @@ export function App() {
     if (e) setError(e);
   };
 
+  const openShell = async (host: string) => {
+    const m = await import("./shell");
+    setShell({ host, Panel: m.ShellPanel });
+  };
+
   const live_ = link === "live";
   return (
     <>
@@ -137,10 +147,11 @@ export function App() {
       </header>
       {status && (
         <main class={live_ ? "" : "stale"}>
-          <Hosts st={status} history={history.current} />
+          <Hosts st={status} history={history.current} onShell={openShell} />
           <Work st={status} act={act} />
         </main>
       )}
+      {shell && <shell.Panel host={shell.host} onClose={() => setShell(null)} />}
     </>
   );
 }

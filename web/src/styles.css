@@ -11,6 +11,8 @@
   --ok: #2c8a4d;
   --warn: #a8660f;
   --bad: #c23b28;
+  --term-bg: #1b1b1a;
+  --term-fg: #e6e6e1;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light;
 }
@@ -29,6 +31,7 @@
     --ok: #5cc27e;
     --warn: #e0a24a;
     --bad: #ef6f5a;
+    --term-bg: #0e0e0d;
     color-scheme: dark;
   }
 }
@@ -46,6 +49,7 @@
   --ok: #5cc27e;
   --warn: #e0a24a;
   --bad: #ef6f5a;
+  --term-bg: #0e0e0d;
   color-scheme: dark;
 }
 
@@ -479,4 +483,41 @@ pre.log {
   td.acts {
     margin-left: auto;
   }
+}
+
+/* ----- Shell ----- */
+
+.shell-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background: rgb(0 0 0 / 0.45);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px;
+}
+.shell {
+  width: min(1200px, 100%);
+  height: min(640px, 100%);
+  display: flex;
+  flex-direction: column;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.shell header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.shell .term {
+  flex: 1;
+  min-height: 0;
+  padding: 6px;
+  background: var(--term-bg);
 }

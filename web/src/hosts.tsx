@@ -7,14 +7,15 @@ import type { Gpu, HostStatus, Item, Sample, Status } from "./types";
 interface Props {
   st: Status;
   history: History;
+  onShell: (host: string) => void;
 }
 
-export function Hosts({ st, history }: Props) {
+export function Hosts({ st, history, onShell }: Props) {
   if (st.hosts.length === 0) return <p class="empty">No hosts configured.</p>;
   return (
     <section class="hosts">
       {st.hosts.map((h) => (
-        <HostCard key={h.name} h={h} st={st} history={history} />
+        <HostCard key={h.name} h={h} st={st} history={history} onShell={onShell} />
       ))}
     </section>
   );
@@ -24,7 +25,7 @@ function label(it: Item) {
   return it.label ?? it.command ?? (it.kind === "lease" ? "lease" : "");
 }
 
-function HostCard({ h, st, history }: Props & { h: HostStatus }) {
+function HostCard({ h, st, history, onShell }: Props & { h: HostStatus }) {
   const stale = isStale(h.seen_at, st.now, st.probe_secs);
   const items = st.active.filter((i) => i.host === h.name);
   // An item of ours that took the lock shows as that item, not as its flock.
@@ -44,6 +45,11 @@ function HostCard({ h, st, history }: Props & { h: HostStatus }) {
         {h.removed && <span class="tag warn">removed</span>}
         <span class="grow" />
         <span class={held ? "lock held" : "lock"}>{held ? "locked" : "free"}</span>
+        {st.shell && !h.removed && (
+          <button class="ghost" onClick={() => onShell(h.name)}>
+            Shell
+          </button>
+        )}
       </header>
       {h.error ? (
         <div class="note err">{h.error}</div>

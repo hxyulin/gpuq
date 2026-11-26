@@ -165,6 +165,39 @@ Queued items that no configured host can run stay queued. The status marks
 them unplaceable, and they start if a matching host returns. The UI shows
 each change on its next update.
 
+## Remote shell
+
+`gpuq serve --shell` adds a terminal to the UI: each host gets a Shell
+button that opens `ssh -tt <alias>` on the coordinator's machine, on a
+pseudo-terminal streamed to the browser over a WebSocket.
+
+**It is off by default, and turning it on gives everyone who has the token
+an interactive shell on every configured host, as the user that runs
+`gpuq serve`.** On a shared tailnet, anyone who gets the token, from a
+copied `gpuq url` link, browser storage or shell history, can read and
+change everything those SSH keys reach. Leave it off unless only you can
+reach the UI, and rotate the token (delete `token` in the state directory
+and restart) if it may have leaked.
+
+What limits it:
+
+- The WebSocket upgrade needs the token even with `--open-reads`.
+- The `Origin` header must match the address serving the page (`Host`, or
+  `X-Forwarded-Host` behind a proxy), so other sites can't open a shell
+  with a token stored in your browser.
+- The client sends only a host name. The coordinator runs the configured
+  `ssh` command with `-tt` and that host's alias; a name that isn't in
+  `hosts.toml` is refused. There is no way to pass a command or another
+  host.
+- Each session's start and end, the host and the client address go to the
+  event log (`GET /api/log`); behind Tailscale Serve the entry includes the
+  tailnet user and address that Serve forwards.
+- A session closes after 15 minutes without input; `--shell-idle 30m`
+  changes that.
+
+The shell doesn't take the GPU lock, and the UI says so. Don't benchmark
+from it: use `gpuq run` or a lease.
+
 ## Using the CLI
 
 ```sh
@@ -271,7 +304,7 @@ seconds later. A time limit runs the command under `timeout`.
 ## API
 
 Every request needs `Authorization: Bearer <token>`, or a `token` query
-parameter for `EventSource`. Only the UI's files are served without it.
+parameter for `EventSource` and WebSocket. Only the UI's files are served without it.
 
 | Method and path | Purpose |
 |---|---|
@@ -291,6 +324,7 @@ parameter for `EventSource`. Only the UI's files are served without it.
 | `POST /api/reload` | reread the host list (`ReloadReport`) |
 | `GET /api/history` | recent readings of every GPU (`GpuHistory`) |
 | `GET /api/log?limit=100` | the event log, newest first (`LogEntry`) |
+| `GET /api/shell?host=NAME` | WebSocket to a shell on a host; only with `--shell` |
 
 Request and response types are in `src/model.rs`.
 
@@ -348,6 +382,8 @@ Dependencies beyond tokio, axum, serde and clap:
   shares hyper with axum.
 - `base64` encodes job scripts for the host.
 - `include_dir` compiles `web/dist` into the binary.
+- `portable-pty` runs the remote shell's `ssh` on a pseudo-terminal, and
+  axum's `ws` feature carries it to the browser.
 - `toml`, `thiserror`, `anyhow` and `tracing` round out the list.
 
 ## License

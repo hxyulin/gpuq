@@ -13,6 +13,7 @@ use gpuq::api::{Reads, Settings};
 use gpuq::config::{self, Config};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::Ssh;
+use gpuq::shell::ShellSettings;
 use gpuq::store::Store;
 use gpuq::units;
 
@@ -93,6 +94,17 @@ struct ServeArgs {
     /// Serve arrive from loopback too.
     #[arg(long)]
     open_reads: bool,
+    /// Serve a terminal on any configured host in the web UI. Anyone with
+    /// the token gets a shell on every host; see the README before using it.
+    #[arg(long)]
+    shell: bool,
+    /// Close a shell after this long without input.
+    #[arg(long, default_value = "15m", value_parser = parse_secs)]
+    shell_idle: Duration,
+}
+
+fn parse_secs(s: &str) -> Result<Duration, units::ParseUnitError> {
+    units::parse_duration(s).map(Duration::from_secs)
 }
 
 fn main() -> ExitCode {
@@ -151,6 +163,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
         follow: Duration::from_secs(1),
     };
     let backend = Ssh::new(config.ssh.clone(), Duration::from_secs(30));
+    let shell = args.shell.then(|| ShellSettings {
+        ssh: config.ssh.clone(),
+        idle: args.shell_idle,
+    });
     let hosts = config.hosts.len();
     let coord = Coordinator::new(backend, config, store, logs_dir, timing)?;
     coord.watch_config(args.config.clone());
@@ -161,7 +177,14 @@ async fn serve(args: ServeArgs) -> Result<()> {
     } else {
         Reads::Token
     };
-    let app = gpuq::api::router(coord, Settings { token, reads });
+    let app = gpuq::api::router(
+        coord,
+        Settings {
+            token,
+            reads,
+            shell,
+        },
+    );
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listening on {}", args.listen))?;
@@ -174,12 +197,20 @@ async fn serve(args: ServeArgs) -> Result<()> {
             "are open"
         }
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("serving HTTP")
+    if args.shell {
+        tracing::warn!(
+            "the remote shell is on: anyone with the token can open a shell on every host"
+        );
+    }
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .context("serving HTTP")
 }
 
 /// Takes `state/serve.lock` so that only one coordinator uses the state directory.

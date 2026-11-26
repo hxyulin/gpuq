@@ -89,6 +89,7 @@ export interface Status {
   active: Item[];
   recent: Item[];
   probe_secs: number;
+  shell: boolean;
 }
 
 export interface Sample {

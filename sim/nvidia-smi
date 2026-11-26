@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands in for nvidia-smi in the simulation container: one idle GPU.
+case "$*" in
+  *--query-gpu=*) echo "0, GPU-sim-0000, Simulated GPU, 12.0, 32607, 512, 3, 21.50" ;;
+  *--query-compute-apps=*) [ -f /tmp/fake-gpu-proc ] && cat /tmp/fake-gpu-proc ;;
+  *) echo "simulated nvidia-smi" ;;
+esac
+exit 0

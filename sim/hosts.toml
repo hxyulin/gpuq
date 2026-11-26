@@ -1,0 +1,9 @@
+# Simulation config: one container host reached through ./ssh.
+probe_secs = 2
+ssh = ["sim/ssh"]
+
+[[host]]
+name = "gpuq-sim"
+workdir = "~/gpuq"
+tags = ["sim"]
+lock = { file = "/tmp/gpu.lock" }

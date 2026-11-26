@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for ssh: `ssh <alias> <command>` runs the command in the container
+# named by the alias.
+alias=$1
+shift
+exec docker exec -i "$alias" sh -c "$*"

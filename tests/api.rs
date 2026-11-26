@@ -8,11 +8,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gpuq::api::Reads;
+use gpuq::api::{Reads, Settings};
 use gpuq::config::{Config, HostConfig, LockConfig};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::{Backend, Files, HostError, Launch, Mode, Poll, Probe};
-use gpuq::model::{Gpu, GpuProc, Item, LockHolder, ReloadReport, State, Status};
+use gpuq::model::{Gpu, GpuHistory, GpuProc, Item, LockHolder, ReloadReport, State, Status};
 use gpuq::store::Store;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -200,6 +200,17 @@ fn start(fake: &Fake, dir: &std::path::Path) -> Router {
 }
 
 fn start_with(fake: &Fake, dir: &std::path::Path, reads: Reads) -> Router {
+    start_settings(
+        fake,
+        dir,
+        Settings {
+            reads,
+            ..Settings::new(TOKEN.into())
+        },
+    )
+}
+
+fn start_settings(fake: &Fake, dir: &std::path::Path, settings: Settings) -> Router {
     let config = Config {
         probe_secs: 1,
         ssh: vec!["ssh".into()],
@@ -209,7 +220,7 @@ fn start_with(fake: &Fake, dir: &std::path::Path, reads: Reads) -> Router {
     let coord =
         Coordinator::new(fake.clone(), config, store, dir.join("logs"), TIMING).expect("coord");
     coord.start().expect("start");
-    gpuq::api::router(coord, TOKEN.into(), reads)
+    gpuq::api::router(coord, settings)
 }
 
 fn fleet() -> Fake {
@@ -620,7 +631,7 @@ fn start_from_file(fake: &Fake, dir: &std::path::Path, toml: &str) -> Router {
         Coordinator::new(fake.clone(), config, store, dir.join("logs"), TIMING).expect("coord");
     coord.watch_config(path);
     coord.start().expect("start");
-    gpuq::api::router(coord, TOKEN.into(), Reads::Token)
+    gpuq::api::router(coord, Settings::new(TOKEN.into()))
 }
 
 fn rewrite(dir: &std::path::Path, toml: &str) {
@@ -798,4 +809,83 @@ async fn config_file_changes_reload_without_a_request() {
     );
     let st = status_until(&app, |st| st.hosts.iter().any(|h| h.name == "b")).await;
     assert!(st.hosts.iter().all(|h| !h.removed));
+}
+
+// ----- Hardware monitor -----
+
+#[tokio::test]
+async fn status_carries_the_probe_interval_and_history_grows() {
+    let fake = fleet();
+    let app = start(&fake, &scratch("history"));
+    let st = status_until(&app, |st| st.hosts.iter().all(|h| h.seen_at.is_some())).await;
+    // The UI marks a host stale after three probe intervals.
+    assert_eq!(st.probe_secs, 1);
+
+    fake.state().gpus.get_mut("a").expect("host a")[0].util_pct = Some(87);
+    let mut history: Vec<GpuHistory> = Vec::new();
+    for _ in 0..250 {
+        history = json_call(&app, "GET", "/api/history", None).await;
+        let a = history.iter().find(|h| h.host == "a");
+        if a.is_some_and(|a| a.samples.last().and_then(|s| s.util_pct) == Some(87)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = history
+        .iter()
+        .find(|h| h.host == "a")
+        .expect("history of a");
+    assert_eq!(a.uuid, "GPU-a");
+    assert!(a.samples.len() >= 2, "{a:?}");
+    assert_eq!(a.samples[0].util_pct, Some(0));
+    assert_eq!(a.samples.last().and_then(|s| s.util_pct), Some(87));
+    assert!(a.samples.windows(2).all(|w| w[0].at <= w[1].at));
+    assert!(history.iter().any(|h| h.host == "b"));
+}
+
+// ----- Web UI -----
+
+#[tokio::test]
+async fn serves_the_built_ui_and_its_assets() {
+    let app = start(&fleet(), &scratch("ui"));
+    let req = Request::builder()
+        .uri("/")
+        .body(Body::empty())
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .expect("ascii")
+            .starts_with("text/html")
+    );
+    let html = resp.into_body().collect().await.expect("body").to_bytes();
+    let html = String::from_utf8(html.to_vec()).expect("utf-8");
+    // Every file the page loads is compiled in, so `web/dist` is complete.
+    let assets: Vec<&str> = html
+        .split('"')
+        .filter(|s| s.starts_with("/assets/"))
+        .collect();
+    assert!(!assets.is_empty(), "index.html loads no assets: {html}");
+    for path in assets {
+        let req = Request::builder()
+            .uri(path)
+            .body(Body::empty())
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert!(
+            resp.headers()["cache-control"]
+                .to_str()
+                .expect("ascii")
+                .contains("immutable")
+        );
+    }
+    let req = Request::builder()
+        .uri("/nope.js")
+        .body(Body::empty())
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

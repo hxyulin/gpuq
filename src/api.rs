@@ -1,6 +1,8 @@
 //! The HTTP API and the web UI.
 //!
-//! Reads are open; requests that change state need `Authorization: Bearer <token>`.
+//! Requests that change state need `Authorization: Bearer <token>`; reads
+//! need it too unless the server runs with [`Reads::Open`]. The UI's files,
+//! built from `web/` into `web/dist`, are compiled into the binary.
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -12,10 +14,11 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
+use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::WatchStream;
@@ -24,7 +27,8 @@ use crate::coordinator::{Coordinator, Error, Until};
 use crate::host::Backend;
 use crate::model::{ItemId, JobRequest, LeaseRequest, PriorityRequest, RenewRequest};
 
-const INDEX: &str = include_str!("web/index.html");
+/// The built UI. `web/dist` is committed, so a build needs no Node.
+static DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web/dist");
 
 /// Longest wait one `/wait` request may ask for.
 const MAX_WAIT_SECS: u64 = 300;
@@ -48,10 +52,29 @@ pub enum Reads {
     Token,
 }
 
-/// Builds the router for `coord`. Writes always need `token`; reads need it
-/// when `reads` is [`Reads::Token`]. The page itself is always served, since
-/// it holds no data.
-pub fn router<B: Backend>(coord: Coordinator<B>, token: String, reads: Reads) -> Router {
+/// How the API serves requests.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Needed for writes, and for reads under [`Reads::Token`].
+    pub token: String,
+    pub reads: Reads,
+}
+
+impl Settings {
+    /// Reads need the token.
+    #[must_use]
+    pub fn new(token: String) -> Self {
+        Self {
+            token,
+            reads: Reads::Token,
+        }
+    }
+}
+
+/// Builds the router for `coord`. The UI's files are always served, since
+/// they hold no data.
+pub fn router<B: Backend>(coord: Coordinator<B>, settings: Settings) -> Router {
+    let Settings { token, reads } = settings;
     let state: Shared<B> = Arc::new(AppState { coord, token });
     let auth = || middleware::from_fn_with_state(Arc::clone(&state), require_token::<B>);
     let writes = Router::new()
@@ -70,15 +93,64 @@ pub fn router<B: Backend>(coord: Coordinator<B>, token: String, reads: Reads) ->
         .route("/api/items/{id}", get(item::<B>))
         .route("/api/items/{id}/events", get(item_events::<B>))
         .route("/api/items/{id}/wait", get(wait::<B>))
-        .route("/api/items/{id}/log", get(log::<B>));
+        .route("/api/items/{id}/log", get(log::<B>))
+        .route("/api/history", get(history::<B>))
+        .route("/api/log", get(event_log::<B>));
     if reads == Reads::Token {
         read_routes = read_routes.route_layer(auth());
     }
     Router::new()
-        .route("/", get(|| async { Html(INDEX) }))
         .merge(read_routes)
         .merge(writes)
+        .fallback(get(asset))
         .with_state(state)
+}
+
+/// Serves a file of the built UI: `/` is `index.html`, and the hashed files
+/// under `/assets/` never change.
+async fn asset(uri: axum::http::Uri) -> Response {
+    let path = match uri.path().trim_start_matches('/') {
+        "" => "index.html",
+        p => p,
+    };
+    let Some(file) = DIST.get_file(path) else {
+        let body = serde_json::json!({ "error": "not found" });
+        return (StatusCode::NOT_FOUND, Json(body)).into_response();
+    };
+    let cache = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type(path)),
+            (header::CACHE_CONTROL, cache),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+        ],
+        file.contents(),
+    )
+        .into_response()
+}
+
+/// Scripts and styles come only from the binary, and no other site may frame
+/// the page, whose buttons cancel work.
+const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; \
+    connect-src 'self' ws: wss:; img-src 'self'; frame-ancestors 'none'";
+
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit_once('.').map_or("", |(_, ext)| ext) {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
 }
 
 /// A coordinator error as an HTTP response.
@@ -137,21 +209,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn full_status<B: Backend>(s: &AppState<B>) -> Result<crate::model::Status, Error> {
+    s.coord.status()
+}
+
 async fn status<B: Backend>(State(s): State<Shared<B>>) -> ApiResult<crate::model::Status> {
-    Ok(Json(s.coord.status()?))
+    Ok(Json(full_status(&s)?))
+}
+
+async fn history<B: Backend>(State(s): State<Shared<B>>) -> Json<Vec<crate::model::GpuHistory>> {
+    Json(s.coord.history())
+}
+
+async fn event_log<B: Backend>(
+    State(s): State<Shared<B>>,
+    Query(q): Query<ItemsQuery>,
+) -> ApiResult<Vec<crate::model::LogEntry>> {
+    Ok(Json(s.coord.log(q.limit.min(1000))?))
 }
 
 async fn events<B: Backend>(
     State(s): State<Shared<B>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let coord = s.coord.clone();
+    let state = Arc::clone(&s);
     // A watch stream skips intermediate versions, so the pause below also
     // merges bursts of changes into one update.
     let stream = WatchStream::new(coord.changes()).then(move |_| {
-        let coord = coord.clone();
+        let state = Arc::clone(&state);
         async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let event = match coord.status() {
+            let event = match full_status(&state) {
                 Ok(status) => Event::default()
                     .event("status")
                     .json_data(status)

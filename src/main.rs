@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use gpuq::api::Reads;
+use gpuq::api::{Reads, Settings};
 use gpuq::config::{self, Config};
 use gpuq::coordinator::{Coordinator, Timing};
 use gpuq::host::Ssh;
@@ -161,7 +161,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     } else {
         Reads::Token
     };
-    let app = gpuq::api::router(coord, token, reads);
+    let app = gpuq::api::router(coord, Settings { token, reads });
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listening on {}", args.listen))?;

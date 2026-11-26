@@ -268,6 +268,35 @@ pub struct Status {
     pub active: Vec<Item>,
     /// The most recently finished items, newest first.
     pub recent: Vec<Item>,
+    /// Seconds between probes of each host, for judging how old `seen_at` is.
+    #[serde(default)]
+    pub probe_secs: u64,
+}
+
+/// One probe's reading of a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    /// Unix time of the probe.
+    pub at: i64,
+    pub util_pct: Option<u32>,
+    pub mem_used_mib: u64,
+    pub power_w: Option<f64>,
+}
+
+/// Recent readings of one GPU, oldest first, from `/api/history`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GpuHistory {
+    pub host: String,
+    pub uuid: String,
+    pub samples: Vec<Sample>,
+}
+
+/// An entry of the coordinator's event log, from `/api/log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub at: i64,
+    pub item: Option<ItemId>,
+    pub text: String,
 }
 
 /// Body of `POST /api/items/{id}/priority`.

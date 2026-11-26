@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::config::HostConfig;
-use crate::model::{Gpu, Item, ItemId, Kind, State, Stop};
+use crate::model::{Gpu, Item, ItemId, Kind, LogEntry, State, Stop};
 
 /// A database operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -290,6 +290,25 @@ impl Store {
             .conn
             .prepare("SELECT at, text FROM events WHERE item_id = ?1 ORDER BY id")?;
         let rows = stmt.query_map([item], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Returns the `limit` most recent events, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn log(&self, limit: u32) -> Result<Vec<LogEntry>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT at, item_id, text FROM events ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit], |row| {
+            Ok(LogEntry {
+                at: row.get(0)?,
+                item: row.get(1)?,
+                text: row.get(2)?,
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

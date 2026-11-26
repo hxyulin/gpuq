@@ -33,7 +33,14 @@ state directory refuses to start; `serve.lock` there holds the running
 coordinator's pid.
 
 `gpuq url` prints the UI address with the token. Opening it once stores the
-token in the browser.
+token in the browser's local storage and removes it from the address bar.
+
+The UI shows each host with its lock holder and, per GPU, utilization, memory
+and power with the last 30 minutes as sparklines. Below are running jobs and
+leases with live logs, the queue with editable priorities, and recent items.
+If the event stream drops, for example while the coordinator restarts behind
+Tailscale Serve, the page dims the numbers, shows how old they are and
+reconnects on its own.
 
 ### Reaching the UI over Tailscale
 
@@ -264,7 +271,7 @@ seconds later. A time limit runs the command under `timeout`.
 ## API
 
 Every request needs `Authorization: Bearer <token>`, or a `token` query
-parameter for `EventSource`. Only the page at `/` is served without it.
+parameter for `EventSource`. Only the UI's files are served without it.
 
 | Method and path | Purpose |
 |---|---|
@@ -282,6 +289,8 @@ parameter for `EventSource`. Only the page at `/` is served without it.
 | `POST /api/leases/{id}/renew` | `{"secs": n}` |
 | `POST /api/leases/{id}/release` | release |
 | `POST /api/reload` | reread the host list (`ReloadReport`) |
+| `GET /api/history` | recent readings of every GPU (`GpuHistory`) |
+| `GET /api/log?limit=100` | the event log, newest first (`LogEntry`) |
 
 Request and response types are in `src/model.rs`.
 
@@ -304,6 +313,30 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+### Web UI
+
+The UI is a Preact and TypeScript app in `web/`, built with
+[Vite+](https://viteplus.dev) (`vite-plus`, the `vp` command). The built
+files in `web/dist` are committed and compiled into the binary with
+`include_dir`, so `cargo install` needs no Node. After changing anything in
+`web/`, rebuild and commit `web/dist` with it; `cargo test` checks that every
+file `index.html` loads is there.
+
+Node and pnpm come from `flake.nix`. With [direnv](https://direnv.net),
+`direnv allow` once loads them on `cd`; without it, prefix commands with
+`nix develop -c`.
+
+```sh
+cd web
+pnpm install
+pnpm vp dev          # http://localhost:5173, proxies /api to 127.0.0.1:7733
+pnpm vp check        # format, lint and type check
+pnpm vp test run     # unit tests
+pnpm vp build        # writes web/dist
+```
+
+Open the dev server with `#token=<token>` once, as with `gpuq url`.
+
 The API tests in `tests/api.rs` run the coordinator against an in-memory
 fake of `host::Backend`, so they need no SSH.
 
@@ -314,6 +347,7 @@ Dependencies beyond tokio, axum, serde and clap:
 - `reqwest` without default features gives the CLI a plain-HTTP client that
   shares hyper with axum.
 - `base64` encodes job scripts for the host.
+- `include_dir` compiles `web/dist` into the binary.
 - `toml`, `thiserror`, `anyhow` and `tracing` round out the list.
 
 ## License

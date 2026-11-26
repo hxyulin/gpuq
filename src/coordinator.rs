@@ -1,6 +1,6 @@
 //! The coordinator: queue, dispatch, host monitoring and job following.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime};
@@ -12,8 +12,8 @@ use crate::config::{Config, HostConfig};
 use crate::dispatch::{self, Assignment, FleetGpu, Queued};
 use crate::host::{Backend, HostError, Launch, Mode, Poll};
 use crate::model::{
-    self, Gpu, HostStatus, Item, ItemId, JobRequest, Kind, LeaseRequest, QueueEntry, ReloadReport,
-    State, Status, Stop,
+    self, Gpu, GpuHistory, HostStatus, Item, ItemId, JobRequest, Kind, LeaseRequest, LogEntry,
+    QueueEntry, ReloadReport, Sample, State, Status, Stop,
 };
 use crate::reconcile::{self, Step};
 use crate::store::{Store, StoreError};
@@ -73,6 +73,10 @@ const RECENT: u32 = 20;
 /// A probe older than this many probe intervals makes a host count as down.
 const STALE_PROBES: u32 = 3;
 
+/// Readings kept per GPU for `/api/history`: 30 minutes at the default
+/// 5-second probe interval.
+const HISTORY: usize = 360;
+
 /// The coordinator. Clones share one state.
 pub struct Coordinator<B> {
     inner: Arc<Inner<B>>,
@@ -104,6 +108,8 @@ struct Inner<B> {
     hosts: Mutex<HashMap<String, HostStatus>>,
     /// The GPUs last seen on each host, kept while a host is down.
     inventory: Mutex<HashMap<String, Vec<Gpu>>>,
+    /// Recent readings per host and GPU UUID, oldest first.
+    history: Mutex<HashMap<(String, String), VecDeque<Sample>>>,
     following: Mutex<HashSet<ItemId>>,
     wake: Mutex<HashMap<String, Arc<Notify>>>,
     changes: watch::Sender<u64>,
@@ -136,6 +142,7 @@ impl<B: Backend> Coordinator<B> {
                 store: Mutex::new(store),
                 hosts: Mutex::new(HashMap::new()),
                 inventory: Mutex::new(inventory),
+                history: Mutex::new(HashMap::new()),
                 following: Mutex::new(HashSet::new()),
                 wake: Mutex::new(HashMap::new()),
                 changes: watch::channel(0).0,
@@ -235,6 +242,40 @@ impl<B: Backend> Coordinator<B> {
 
     fn bump(&self) {
         self.inner.changes.send_modify(|v| *v += 1);
+    }
+
+    /// Records `text` in the event log, outside any item.
+    pub fn note(&self, text: &str) {
+        self.event(None, text);
+    }
+
+    /// Returns the `limit` most recent events, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be read.
+    pub fn log(&self, limit: u32) -> Result<Vec<LogEntry>, Error> {
+        Ok(self.store().log(limit)?)
+    }
+
+    /// Returns the recent readings of every GPU, oldest first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    #[must_use]
+    pub fn history(&self) -> Vec<GpuHistory> {
+        let history = self.inner.history.lock().expect("history lock poisoned");
+        let mut out: Vec<GpuHistory> = history
+            .iter()
+            .map(|((host, uuid), samples)| GpuHistory {
+                host: host.clone(),
+                uuid: uuid.clone(),
+                samples: samples.iter().copied().collect(),
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.host, &a.uuid).cmp(&(&b.host, &b.uuid)));
+        out
     }
 
     fn event(&self, item: Option<ItemId>, text: &str) {
@@ -575,6 +616,7 @@ impl<B: Backend> Coordinator<B> {
             queue,
             active,
             recent,
+            probe_secs: self.probe_interval(&config).as_secs().max(1),
         })
     }
 
@@ -674,6 +716,11 @@ impl<B: Backend> Coordinator<B> {
             .lock()
             .expect("monitors lock poisoned")
             .remove(name);
+        self.inner
+            .history
+            .lock()
+            .expect("history lock poisoned")
+            .retain(|(h, _), _| h != name);
         tracing::info!(host = name, "host removed from the status");
         self.bump();
     }
@@ -819,8 +866,10 @@ impl<B: Backend> Coordinator<B> {
                 if status.error.is_some() {
                     tracing::info!(host = host.name, "host reachable again");
                 }
-                status.seen_at = Some(model::now());
+                let now = model::now();
+                status.seen_at = Some(now);
                 status.error = None;
+                self.record_history(&host.name, &probe.gpus, now);
                 status.holders = probe.holders;
                 let mut inventory = self
                     .inner
@@ -846,6 +895,26 @@ impl<B: Backend> Coordinator<B> {
                 }
                 status.error = Some(e.to_string());
             }
+        }
+    }
+
+    fn record_history(&self, host: &str, gpus: &[Gpu], at: i64) {
+        let mut history = self.inner.history.lock().expect("history lock poisoned");
+        // GPUs that left the host, or a host that left the config, drop out.
+        history.retain(|(h, uuid), _| h != host || gpus.iter().any(|g| &g.uuid == uuid));
+        for g in gpus {
+            let samples = history
+                .entry((host.to_owned(), g.uuid.clone()))
+                .or_default();
+            if samples.len() == HISTORY {
+                samples.pop_front();
+            }
+            samples.push_back(Sample {
+                at,
+                util_pct: g.util_pct,
+                mem_used_mib: g.mem_used_mib,
+                power_w: g.power_w,
+            });
         }
     }
 

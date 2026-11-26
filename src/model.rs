@@ -243,6 +243,7 @@ pub struct QueueEntry {
     /// How many GPUs in the fleet match the item's requirements.
     pub eligible: usize,
     /// No configured GPU matches, so the item cannot start until the config changes.
+    #[serde(default)]
     pub unplaceable: bool,
 }
 

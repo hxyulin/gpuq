@@ -717,7 +717,12 @@ impl<B: Backend> Coordinator<B> {
             Err(e) => {
                 let msg = format!("{}; keeping the previous config", error_chain(&e));
                 tracing::error!("config reload failed: {msg}");
-                self.event(None, &format!("config reload failed: {msg}"));
+                if let Err(e) =
+                    self.store()
+                        .event(model::now(), None, &format!("config reload failed: {msg}"))
+                {
+                    tracing::warn!("recording event: {e}");
+                }
                 Err(Error::Config(msg))
             }
         }
@@ -1205,11 +1210,11 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
 
 /// Formats an error with its sources, such as the TOML parse position.
 fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut msg = e.to_string();
+    let mut msg = e.to_string().trim_end().to_owned();
     let mut source = e.source();
     while let Some(s) = source {
         msg.push_str(": ");
-        msg.push_str(&s.to_string());
+        msg.push_str(s.to_string().trim_end());
         source = s.source();
     }
     msg

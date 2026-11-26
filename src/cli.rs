@@ -162,15 +162,39 @@ impl Client {
         self.get(&format!("/api/items/{id}")).await
     }
 
+    /// Long-polls an item, retrying while the coordinator is unreachable, so
+    /// that a coordinator restart doesn't end a waiting `gpuq run`.
     async fn wait(&self, id: ItemId, until: &str) -> Result<Item> {
-        self.get(&format!("/api/items/{id}/wait?until={until}&timeout=60"))
-            .await
+        let path = format!("/api/items/{id}/wait?until={until}&timeout=60");
+        let mut warned = false;
+        loop {
+            match self.get(&path).await {
+                Err(e) if is_unreachable(&e) => {
+                    if !warned {
+                        eprintln!("gpuq: lost the coordinator; retrying");
+                        warned = true;
+                    }
+                    tokio::time::sleep(RETRY).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     async fn cancel(&self, id: ItemId) -> Result<Item> {
         self.post(&format!("/api/items/{id}/cancel"), &serde_json::json!({}))
             .await
     }
+}
+
+/// Pause between attempts to reach a restarting coordinator.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// Returns true if `e` means the coordinator could not be reached at all.
+fn is_unreachable(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+        .any(|r| r.is_connect() || r.is_timeout() || r.is_request())
 }
 
 async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
